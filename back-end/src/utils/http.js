@@ -29,4 +29,27 @@ const escapePostgrestSearch = (value) => String(value)
     .slice(0, 100)
     .replace(/[\\%_(),.*]/g, (character) => `\\${character}`);
 
-module.exports = { createHttpError, asyncHandler, parsePagination, assertUuid, isPlainObject, escapePostgrestSearch };
+const runLongPoll = async (req, res, maxWaitMs, task) => {
+    let waitMs = 0;
+    if (req.query.wait_ms !== undefined) {
+        const parsed = Number(req.query.wait_ms);
+        if (!Number.isFinite(parsed) || parsed < 0) throw createHttpError(400, 'wait_ms không hợp lệ');
+        waitMs = Math.min(maxWaitMs, Math.floor(parsed));
+    }
+    const abortController = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+        const data = await task({ waitMs, signal: abortController.signal });
+        if (!res.writableEnded && !res.destroyed) {
+            return res.json({ success: true, data });
+        }
+        return undefined;
+    } finally {
+        res.off('close', onClose);
+    }
+};
+
+module.exports = { createHttpError, asyncHandler, parsePagination, assertUuid, isPlainObject, escapePostgrestSearch, runLongPoll };

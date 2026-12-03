@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <esp_heap_caps.h>
 #include <math.h>
 #include <string.h>
@@ -11,18 +14,41 @@
 #include "generated_model.stub.h"
 #endif
 
-static int8_t* unpackWeights(const uint8_t *zData, size_t zLen, size_t rawLen) {
+static constexpr size_t INTERNAL_HEAP_RESERVE = 80 * 1024;
+static constexpr size_t MAX_INTERNAL_TENSOR_BYTES = 128 * 1024;
+
+static int8_t* unpackWeights(const uint8_t *zData, size_t zLen, size_t rawLen,
+                             int8_t *reusableScratch = nullptr, size_t scratchBytes = 0,
+                             bool *outOwnsBuffer = nullptr) {
+  if (outOwnsBuffer) *outOwnsBuffer = false;
   if (!zData || zLen == 0 || rawLen == 0) return nullptr;
-  void *buf = heap_caps_malloc(rawLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!buf && rawLen <= 16384) {
-    buf = heap_caps_malloc(rawLen, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  void *buf = nullptr;
+  bool owns = false;
+  if (reusableScratch && rawLen <= scratchBytes) {
+    buf = reusableScratch;
+  } else {
+    buf = heap_caps_malloc(rawLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf && rawLen <= 16384) {
+      buf = heap_caps_malloc(rawLen, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    owns = (buf != nullptr);
   }
   if (!buf) return nullptr;
   if (!inflateRaw(zData, zLen, (uint8_t*)buf, rawLen)) {
-    heap_caps_free(buf);
+    if (owns) heap_caps_free(buf);
     return nullptr;
   }
+  if (outOwnsBuffer) *outOwnsBuffer = owns;
   return (int8_t*)buf;
+}
+
+static void* allocInternalRespectingReserve(size_t bytes, size_t reserveBytes = INTERNAL_HEAP_RESERVE) {
+  const uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  size_t freeInternal = heap_caps_get_free_size(internalCaps);
+  if (freeInternal > bytes + reserveBytes) {
+    return heap_caps_malloc(bytes, internalCaps);
+  }
+  return nullptr;
 }
 
 static float* allocFloats(size_t count) {
@@ -30,14 +56,10 @@ static float* allocFloats(size_t count) {
   size_t bytes = count * sizeof(float);
   // Reserve extra internal SRAM for Wi-Fi/mbedTLS handshakes and camera DMA
   // while spilling larger feature maps cleanly to PSRAM.
-  constexpr size_t INTERNAL_HEAP_RESERVE = 80 * 1024;
-  constexpr size_t MAX_INTERNAL_TENSOR_BYTES = 128 * 1024;
   const uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
   void *p = nullptr;
   if (bytes <= MAX_INTERNAL_TENSOR_BYTES) {
-    size_t freeInternal = heap_caps_get_free_size(internalCaps);
-    if (freeInternal > bytes + INTERNAL_HEAP_RESERVE)
-      p = heap_caps_malloc(bytes, internalCaps);
+    p = allocInternalRespectingReserve(bytes);
   }
   if (!p) p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!p) p = heap_caps_malloc(bytes, internalCaps);
@@ -54,6 +76,112 @@ bool palmHasTrainedModel() {
 }
 
 #if PALM_MODEL_AVAILABLE
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O3")
+#endif
+
+static constexpr int CONV_STRIP_H = 8;
+static constexpr int CONV_MAX_W = 64;
+static constexpr int CONV_STRIP_PIXELS = CONV_STRIP_H * CONV_MAX_W; // 512
+static constexpr size_t CONV_SCRATCH_FLOATS =
+    (size_t)4 * CONV_STRIP_PIXELS + (size_t)(CONV_STRIP_H + 2) * (CONV_MAX_W + 2); // 2708 floats (~10.6 KB)
+
+// Dual-core dynamic work-stealing helper for purely internal-DRAM stages
+// (classic ESP32 PSRAM caches on Core 0 and Core 1 do not snoop each other,
+// so only internal-DRAM-backed parallel jobs like streamedGabor run on Core 0).
+struct ParallelGaborJob {
+  volatile int nextFilter = 0;
+  const float *inPad = nullptr;
+  float *out0 = nullptr;
+  float *out1 = nullptr;
+};
+
+static portMUX_TYPE s_gaborMux = portMUX_INITIALIZER_UNLOCKED;
+static ParallelGaborJob s_gaborJob;
+static SemaphoreHandle_t s_workerStartSem = nullptr;
+static SemaphoreHandle_t s_workerDoneSem = nullptr;
+static TaskHandle_t s_workerTask = nullptr;
+
+static void runGaborFilter(int g, const float *inPad, float *dst) {
+  float kbuf[225];
+  memcpy(kbuf, g_gabor_bank + (size_t)g * 225, sizeof(kbuf));
+  constexpr int TILE_X = 16;
+  constexpr int PAD_W = 78;
+  for (int y = 0; y < 64; y++) {
+    float *dstRow = dst + (size_t)y * 64;
+    for (int tileX = 0; tileX < 64; tileX += TILE_X) {
+      float acc[TILE_X] = {0};
+      for (int ky = 0; ky < 15; ky++) {
+        const float *row = inPad + (size_t)(y + ky) * PAD_W + tileX;
+        const float *krow = kbuf + ky * 15;
+        for (int kx = 0; kx < 15; kx++) {
+          const float weight = krow[kx];
+          const float *src = row + kx;
+          for (int x = 0; x < TILE_X; x++) {
+            acc[x] += src[x] * weight;
+          }
+        }
+      }
+      for (int x = 0; x < TILE_X; x++) {
+        const int idx = tileX + x;
+        if (acc[x] > dstRow[idx]) dstRow[idx] = acc[x];
+      }
+    }
+  }
+}
+
+static void runGaborWorkLoop(bool isCore0) {
+  float *dst = isCore0 ? s_gaborJob.out1 : s_gaborJob.out0;
+  uint32_t lastBeat = millis();
+  for (;;) {
+    int g = -1;
+    taskENTER_CRITICAL(&s_gaborMux);
+    if (s_gaborJob.nextFilter < 32) {
+      g = s_gaborJob.nextFilter++;
+    }
+    taskEXIT_CRITICAL(&s_gaborMux);
+    if (g < 0) break;
+
+    runGaborFilter(g, s_gaborJob.inPad, dst);
+
+    if (isCore0) {
+      // Yield briefly so networkTask (priority 2) & IDLE0 WDT stay healthy
+      if (millis() - lastBeat >= 30) {
+        vTaskDelay(1);
+        lastBeat = millis();
+      }
+    } else {
+      yield();
+    }
+  }
+}
+
+static void palmWorkerTask(void *param) {
+  (void)param;
+  for (;;) {
+    if (xSemaphoreTake(s_workerStartSem, portMAX_DELAY) == pdTRUE) {
+      runGaborWorkLoop(true);
+      xSemaphoreGive(s_workerDoneSem);
+    }
+  }
+}
+
+static bool ensurePalmWorker() {
+  if (s_workerTask) return true;
+  if (!s_workerStartSem) s_workerStartSem = xSemaphoreCreateBinary();
+  if (!s_workerDoneSem) s_workerDoneSem = xSemaphoreCreateBinary();
+  if (!s_workerStartSem || !s_workerDoneSem) return false;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <= 4096 + INTERNAL_HEAP_RESERVE) {
+    return false;
+  }
+  BaseType_t ok = xTaskCreatePinnedToCore(palmWorkerTask, "palm_c0", 4096, nullptr, 1, &s_workerTask, 0);
+  if (ok != pdPASS) {
+    s_workerTask = nullptr;
+    return false;
+  }
+  return true;
+}
+
 static void normalize512(float *v) {
   double sum=0;
   for (int i=0;i<PALM_EMBED;i++) sum += (double)v[i]*v[i];
@@ -103,9 +231,54 @@ static Tensor streamedGabor(const Tensor &in) {
   Tensor out=createTensor(1,64,64);
   if(!out.p) return {};
   memset(out.p,0,64*64*sizeof(float));
+
+  // Fast internal-DRAM padded path (+ optional dual-core parallel filter sweep)
+  constexpr int PAD_W = 78;
+  float *inPad = (float*)allocInternalRespectingReserve((size_t)PAD_W * PAD_W * sizeof(float));
+  if (inPad) {
+    memset(inPad, 0, (size_t)PAD_W * PAD_W * sizeof(float));
+    for (int y = 0; y < 64; y++) {
+      memcpy(inPad + (size_t)(y + 7) * PAD_W + 7, in.p + (size_t)y * 64, 64 * sizeof(float));
+    }
+
+    float *out1 = nullptr;
+    if (ensurePalmWorker()) {
+      out1 = (float*)allocInternalRespectingReserve(64 * 64 * sizeof(float));
+    }
+
+    s_gaborJob.inPad = inPad;
+    s_gaborJob.out0 = out.p;
+    s_gaborJob.out1 = out1;
+    taskENTER_CRITICAL(&s_gaborMux);
+    s_gaborJob.nextFilter = 0;
+    taskEXIT_CRITICAL(&s_gaborMux);
+
+    if (out1) {
+      memset(out1, 0, 64 * 64 * sizeof(float));
+      xSemaphoreTake(s_workerDoneSem, 0);
+      xSemaphoreGive(s_workerStartSem);
+      runGaborWorkLoop(false);
+      xSemaphoreTake(s_workerDoneSem, portMAX_DELAY);
+      for (int i = 0; i < 4096; i++) {
+        if (out1[i] > out.p[i]) out.p[i] = out1[i];
+      }
+      heap_caps_free(out1);
+    } else {
+      runGaborWorkLoop(false);
+    }
+
+    heap_caps_free(inPad);
+    for(int i=0;i<4096;i++) {
+      out.p[i]=out.p[i]*g_gbn_slope+g_gbn_bias;
+    }
+    return out;
+  }
+
+  // Fallback path if internal SRAM is heavily committed
   constexpr int TILE_X=8;
   for(int g=0;g<32;g++) {
-    const float *kernel=g_gabor_bank+g*225;
+    float kernel[225];
+    memcpy(kernel, g_gabor_bank+g*225, sizeof(kernel));
     for(int y=0;y<64;y++) {
       const int kyBegin = y < 7 ? 7-y : 0;
       const int kyEnd = y+7 >= 64 ? 64+7-y : 15;
@@ -145,17 +318,128 @@ static Tensor streamedGabor(const Tensor &in) {
 
 // Conv + BatchNorm fused at EXPORT time, ReLU at runtime.
 // Weight-only per-output-channel INT8: wfloat ~= q_weight * scales[oc].
-// No external convolution scratch buffer; float32 activations in PSRAM.
-static Tensor convolution(const Tensor &in,const QuantLayerDef &layer) {
+// Zero-padded internal SRAM strip + 4-channel accumulator keeps inner loop 100% in DRAM/FPU
+// and eliminates repeated PSRAM feature-map thrashing while preserving exact (ic, ky, kx) order.
+static void conv3x3Strip4(const Tensor &in, Tensor &out, const QuantLayerDef &layer,
+                          int oc, int yBegin, int curH, float *scratch) {
+  const int W = in.w, H = in.h, hw = H * W;
+  const int stripPixels = curH * W;
+  const int PW = W + 2;
+
+  float *acc0 = scratch;
+  float *acc1 = acc0 + stripPixels;
+  float *acc2 = acc1 + stripPixels;
+  float *acc3 = acc2 + stripPixels;
+  memset(acc0, 0, (size_t)stripPixels * 4 * sizeof(float));
+
+  float *inStrip = scratch + (size_t)4 * CONV_STRIP_PIXELS;
+  if (yBegin == 0) {
+    memset(inStrip, 0, (size_t)PW * sizeof(float));
+  }
+  if (yBegin + curH == H) {
+    memset(inStrip + (size_t)(curH + 1) * PW, 0, (size_t)PW * sizeof(float));
+  }
+  for (int ry = 0; ry < curH + 2; ry++) {
+    float *r = inStrip + (size_t)ry * PW;
+    r[0] = 0.0f;
+    r[W + 1] = 0.0f;
+  }
+
+  const int srcYStart = (yBegin == 0) ? 0 : (yBegin - 1);
+  const int srcYEnd = (yBegin + curH == H) ? (H - 1) : (yBegin + curH);
+  const int dstRowOffset = (yBegin == 0) ? 1 : 0;
+  const int numCopyRows = srcYEnd - srcYStart + 1;
+
+  const int weightsPerOutput = layer.inputChannels * 9;
+  const int8_t *weights0 = layer.weights + (size_t)(oc + 0) * weightsPerOutput;
+  const int8_t *weights1 = layer.weights + (size_t)(oc + 1) * weightsPerOutput;
+  const int8_t *weights2 = layer.weights + (size_t)(oc + 2) * weightsPerOutput;
+  const int8_t *weights3 = layer.weights + (size_t)(oc + 3) * weightsPerOutput;
+
+  for (int ic = 0; ic < in.c; ic++) {
+    const float *img = in.p + (size_t)ic * hw + (size_t)srcYStart * W;
+    float *dst = inStrip + (size_t)dstRowOffset * PW + 1;
+    for (int sr = 0; sr < numCopyRows; sr++) {
+      memcpy(dst, img, (size_t)W * sizeof(float));
+      img += W;
+      dst += PW;
+    }
+
+    const int8_t *f0 = weights0 + (size_t)ic * 9;
+    const int8_t *f1 = weights1 + (size_t)ic * 9;
+    const int8_t *f2 = weights2 + (size_t)ic * 9;
+    const int8_t *f3 = weights3 + (size_t)ic * 9;
+    float w0[9], w1[9], w2[9], w3[9];
+    for (int t = 0; t < 9; t++) {
+      w0[t] = (float)f0[t];
+      w1[t] = (float)f1[t];
+      w2[t] = (float)f2[t];
+      w3[t] = (float)f3[t];
+    }
+
+    for (int ry = 0; ry < curH; ry++) {
+      const float *p0 = inStrip + (size_t)ry * PW;
+      const float *p1 = p0 + PW;
+      const float *p2 = p1 + PW;
+      float *a0 = acc0 + (size_t)ry * W;
+      float *a1 = acc1 + (size_t)ry * W;
+      float *a2 = acc2 + (size_t)ry * W;
+      float *a3 = acc3 + (size_t)ry * W;
+      for (int x = 0; x < W; x++) {
+        float s0 = a0[x], s1 = a1[x], s2 = a2[x], s3 = a3[x];
+        #define CONV_TAP(idx, val) do { \
+          const float v = (val); \
+          s0 += v * w0[idx]; s1 += v * w1[idx]; \
+          s2 += v * w2[idx]; s3 += v * w3[idx]; \
+        } while (0)
+        CONV_TAP(0, p0[x]);     CONV_TAP(1, p0[x + 1]); CONV_TAP(2, p0[x + 2]);
+        CONV_TAP(3, p1[x]);     CONV_TAP(4, p1[x + 1]); CONV_TAP(5, p1[x + 2]);
+        CONV_TAP(6, p2[x]);     CONV_TAP(7, p2[x + 1]); CONV_TAP(8, p2[x + 2]);
+        #undef CONV_TAP
+        a0[x] = s0; a1[x] = s1; a2[x] = s2; a3[x] = s3;
+      }
+    }
+  }
+
+  const float scale0 = layer.scales[oc + 0], bias0 = layer.biases[oc + 0];
+  const float scale1 = layer.scales[oc + 1], bias1 = layer.biases[oc + 1];
+  const float scale2 = layer.scales[oc + 2], bias2 = layer.biases[oc + 2];
+  const float scale3 = layer.scales[oc + 3], bias3 = layer.biases[oc + 3];
+  const size_t yOff = (size_t)yBegin * W;
+  float *out0 = out.p + (size_t)(oc + 0) * hw + yOff;
+  float *out1 = out.p + (size_t)(oc + 1) * hw + yOff;
+  float *out2 = out.p + (size_t)(oc + 2) * hw + yOff;
+  float *out3 = out.p + (size_t)(oc + 3) * hw + yOff;
+  for (int p = 0; p < stripPixels; p++) {
+    float v0 = acc0[p] * scale0 + bias0;
+    float v1 = acc1[p] * scale1 + bias1;
+    float v2 = acc2[p] * scale2 + bias2;
+    float v3 = acc3[p] * scale3 + bias3;
+    out0[p] = v0 > 0.0f ? v0 : 0.0f;
+    out1[p] = v1 > 0.0f ? v1 : 0.0f;
+    out2[p] = v2 > 0.0f ? v2 : 0.0f;
+    out3[p] = v3 > 0.0f ? v3 : 0.0f;
+  }
+}
+
+static Tensor convolution(const Tensor &in, const QuantLayerDef &layer, float *convScratch) {
   if(!in.p || in.c!=layer.inputChannels) return {};
-  const int k=layer.kernel, radius=k/2,hw=in.h*in.w;
+  const int k=layer.kernel, radius=k/2, hw=in.h*in.w;
   Tensor out=createTensor(layer.outputChannels,in.h,in.w);
   if(!out.p)return {};
 
-  // The exported backbone uses 3x3 convolutions and output channel counts
-  // divisible by four. Compute four output channels over an 8-pixel spatial
-  // tile so each input value and weight is reused before leaving the cache.
-  // For each output pixel, ic/ky/kx accumulation order stays unchanged.
+  if (k == 3 && (layer.outputChannels & 3) == 0 && in.w <= CONV_MAX_W && convScratch) {
+    for (int oc = 0; oc < layer.outputChannels; oc += 4) {
+      for (int yBegin = 0; yBegin < in.h; yBegin += CONV_STRIP_H) {
+        const int curH = (yBegin + CONV_STRIP_H <= in.h) ? CONV_STRIP_H : (in.h - yBegin);
+        conv3x3Strip4(in, out, layer, oc, yBegin, curH, convScratch);
+        yield();
+      }
+    }
+    return out;
+  }
+
+  // Fallback tiled 3x3 path if scratch was unavailable
   if(k==3 && (layer.outputChannels&3)==0) {
     constexpr int OUTPUT_TILE=4;
     constexpr int TILE_X=8;
@@ -267,30 +551,43 @@ static Tensor convolution(const Tensor &in,const QuantLayerDef &layer) {
 
 static Tensor maxPool2(const Tensor &in) {
   if(!in.p||in.h%2||in.w%2)return {};
-  Tensor out=createTensor(in.c,in.h/2,in.w/2);
+  const int ow = in.w / 2, oh = in.h / 2;
+  Tensor out=createTensor(in.c, oh, ow);
   if(!out.p)return {};
-  int a=in.h*in.w,b=out.h*out.w;
-  for(int c=0;c<in.c;c++)for(int y=0;y<out.h;y++)for(int x=0;x<out.w;x++) {
-    const float *v=in.p+(size_t)c*a+(2*y)*in.w+2*x;
-    float best=fmaxf(fmaxf(v[0],v[1]),fmaxf(v[in.w],v[in.w+1]));
-    out.p[(size_t)c*b+y*out.w+x]=best;
+  const int a = in.h * in.w, b = oh * ow;
+  for (int c = 0; c < in.c; c++) {
+    const float *srcBase = in.p + (size_t)c * a;
+    float *dst = out.p + (size_t)c * b;
+    for (int y = 0; y < oh; y++) {
+      const float *r0 = srcBase + (size_t)(y * 2) * in.w;
+      const float *r1 = r0 + in.w;
+      for (int x = 0; x < ow; x++) {
+        const int sx = x * 2;
+        const float m0 = fmaxf(r0[sx], r0[sx + 1]);
+        const float m1 = fmaxf(r1[sx], r1[sx + 1]);
+        *dst++ = fmaxf(m0, m1);
+      }
+    }
   }
   return out;
 }
 
-static bool block(Tensor &cur,int firstLayer,int pool) {
+static bool block(Tensor &cur, int firstLayer, int pool,
+                  int8_t *weightScratch, size_t weightScratchBytes,
+                  float *convScratch) {
   for(int j=0;j<2;j++) {
     const int idx = firstLayer + j;
     QuantLayerDef layer = g_layers[idx];
-    int8_t *unpacked = nullptr;
+    bool ownsWeights = false;
     if (!layer.weights) {
       const CompressedBlob &blob = g_layer_blobs[idx];
-      unpacked = unpackWeights(blob.data, blob.zLen, blob.rawLen);
+      int8_t *unpacked = unpackWeights(blob.data, blob.zLen, blob.rawLen,
+                                       weightScratch, weightScratchBytes, &ownsWeights);
       if (!unpacked) return false;
       layer.weights = unpacked;
     }
-    Tensor next = convolution(cur, layer);
-    if (unpacked) heap_caps_free(unpacked);
+    Tensor next = convolution(cur, layer, convScratch);
+    if (ownsWeights && layer.weights) heap_caps_free((void*)layer.weights);
     if(!next.p)return false;
     releaseTensor(cur);
     cur=next;
@@ -316,35 +613,49 @@ static bool poolToFcInput(const Tensor &t,float pooled[1024]) {
   return true;
 }
 
-static bool fullyConnected(const float pooled[1024],float z[512]) {
-  int8_t *fcW = unpackWeights(g_fc_weights_z, g_fc_weights_z_len, g_fc_weights_raw_len);
+static bool fullyConnected(const float pooled[1024], float z[512],
+                           int8_t *weightScratch, size_t weightScratchBytes) {
+  bool ownsWeights = false;
+  int8_t *fcW = unpackWeights(g_fc_weights_z, g_fc_weights_z_len, g_fc_weights_raw_len,
+                              weightScratch, weightScratchBytes, &ownsWeights);
   if (!fcW) return false;
   for(int oc=0;oc<512;oc++) {
     const int8_t* weights=fcW+(size_t)oc*1024;
     float acc=0;
-    for(int i=0;i<1024;i++)acc+=pooled[i]*(float)weights[i];
+    for(int i=0;i<1024;i+=4) {
+      acc+=pooled[i+0]*(float)weights[i+0];
+      acc+=pooled[i+1]*(float)weights[i+1];
+      acc+=pooled[i+2]*(float)weights[i+2];
+      acc+=pooled[i+3]*(float)weights[i+3];
+    }
     z[oc]=acc*g_fc_scales[oc]+g_fc_biases[oc];
-    if((oc&31)==0)yield();
+    if((oc&63)==0)yield();
   }
-  heap_caps_free(fcW);
+  if (ownsWeights) heap_caps_free(fcW);
   normalize512(z);
   return true;
 }
 
-static bool palmbridgeBlend(float z[512]) {
-  int8_t *pW = unpackWeights(g_p_weights_z, g_p_weights_z_len, g_p_weights_raw_len);
+static bool palmbridgeBlend(float z[512],
+                            int8_t *weightScratch, size_t weightScratchBytes) {
+  bool ownsWeights = false;
+  int8_t *pW = unpackWeights(g_p_weights_z, g_p_weights_z_len, g_p_weights_raw_len,
+                             weightScratch, weightScratchBytes, &ownsWeights);
   if (!pW) return false;
   int chosen=-1;
   float best=INFINITY;
   for(int row=0;row<512;row++) {
     const int8_t* weights=pW+(size_t)row*512;
-    float factor=g_p_scales[row],dist=0;
-    for(int i=0;i<512;i++) {
-      float delta=z[i]-(float)weights[i]*factor;
-      dist+=delta*delta;
+    const float factor=g_p_scales[row];
+    float dist=0;
+    for(int i=0;i<512;i+=4) {
+      const float d0=z[i+0]-(float)weights[i+0]*factor; dist+=d0*d0;
+      const float d1=z[i+1]-(float)weights[i+1]*factor; dist+=d1*d1;
+      const float d2=z[i+2]-(float)weights[i+2]*factor; dist+=d2*d2;
+      const float d3=z[i+3]-(float)weights[i+3]*factor; dist+=d3*d3;
     }
     if(dist<best){best=dist;chosen=row;}
-    if((row&31)==0)yield();
+    if((row&63)==0)yield();
   }
   if(chosen>=0) {
     const int8_t* weights=pW+(size_t)chosen*512;
@@ -352,7 +663,7 @@ static bool palmbridgeBlend(float z[512]) {
     for(int i=0;i<512;i++)z[i]=0.7f*z[i]+0.3f*(float)weights[i]*factor;
     normalize512(z);
   }
-  heap_caps_free(pW);
+  if (ownsWeights) heap_caps_free(pW);
   return true;
 }
 #endif
@@ -372,23 +683,58 @@ bool palmPredict(const uint8_t* roi64,PalmPrediction &result) {
   releaseTensor(cur);
   if(!g.p){Serial.println("[OOM] Gabor");return false;}
   cur=g;
+
+  // Allocate ONE reusable PSRAM buffer for all inflated weight blobs (eliminates 9 malloc/free cycles)
+  size_t maxWeightBytes = g_fc_weights_raw_len;
+  if (g_p_weights_raw_len > maxWeightBytes) maxWeightBytes = g_p_weights_raw_len;
+  for (int i = 0; i < 8; i++) {
+    if (g_layer_blobs[i].rawLen > maxWeightBytes) maxWeightBytes = g_layer_blobs[i].rawLen;
+  }
+  int8_t *weightScratch = (int8_t*)heap_caps_malloc(maxWeightBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!weightScratch) maxWeightBytes = 0;
+
+  float *convScratch = allocFloats(CONV_SCRATCH_FLOATS);
+
   for(int stage=0;stage<4;stage++) {
-    if(!block(cur,stage*2,stage<3)) {
+    if(!block(cur,stage*2,stage<3,weightScratch,maxWeightBytes,convScratch)) {
       Serial.printf("[OOM/RUNTIME] convolution stage %d\n",stage+1);
+      releaseFloats(convScratch);
+      if(weightScratch) heap_caps_free(weightScratch);
       releaseTensor(cur);
       return false;
     }
     Serial.printf("[MODEL] block%d: %d x %d x %d | free PSRAM=%u\n",
       stage+1,cur.c,cur.h,cur.w,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   }
+  releaseFloats(convScratch);
+
   float *pooled=allocFloats(1024),*z=allocFloats(512);
-  if(!pooled||!z){releaseFloats(pooled);releaseFloats(z);releaseTensor(cur);return false;}
+  if(!pooled||!z){
+    releaseFloats(pooled);releaseFloats(z);
+    if(weightScratch) heap_caps_free(weightScratch);
+    releaseTensor(cur);
+    return false;
+  }
   bool good=poolToFcInput(cur,pooled);
   releaseTensor(cur);
-  if(!good){releaseFloats(pooled);releaseFloats(z);return false;}
-  if(!fullyConnected(pooled,z)){releaseFloats(pooled);releaseFloats(z);return false;}
+  if(!good){
+    releaseFloats(pooled);releaseFloats(z);
+    if(weightScratch) heap_caps_free(weightScratch);
+    return false;
+  }
+  if(!fullyConnected(pooled,z,weightScratch,maxWeightBytes)){
+    releaseFloats(pooled);releaseFloats(z);
+    if(weightScratch) heap_caps_free(weightScratch);
+    return false;
+  }
   releaseFloats(pooled);
-  if(!palmbridgeBlend(z)){releaseFloats(z);return false;}
+  if(!palmbridgeBlend(z,weightScratch,maxWeightBytes)){
+    releaseFloats(z);
+    if(weightScratch) heap_caps_free(weightScratch);
+    return false;
+  }
+  if(weightScratch) heap_caps_free(weightScratch);
+
   int bestIndex=-1;
   for(int k=0;k<4;k++) {
     float s=0;

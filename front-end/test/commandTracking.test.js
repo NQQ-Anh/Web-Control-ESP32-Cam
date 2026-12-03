@@ -35,6 +35,20 @@ test('waitForCommand reports an expired command and does not create or resend it
   assert.equal(requests, 1)
 })
 
+test('waitForCommand passes bounded wait_ms and handles immediate terminal ACK', async () => {
+  const seenUrls = []
+  const result = await waitForCommand({
+    get: async (url) => {
+      seenUrls.push(url)
+      return { data: { data: { ...pendingCommand, status: 'acknowledged' } } }
+    },
+  }, pendingCommand, { waitMs: 8000, sleep: async () => {} })
+
+  assert.equal(result.status, 'acknowledged')
+  assert.equal(seenUrls.length, 1)
+  assert.match(seenUrls[0], /^\/commands\/command-1\?wait_ms=\d+$/)
+})
+
 test('waitForCommand reports unknown after status reads fail', async () => {
   let requests = 0
   const result = await waitForCommand({

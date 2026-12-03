@@ -1,6 +1,6 @@
 const devicesService = require('../services/devices.service');
 const deviceApiService = require('../services/deviceApi.service');
-const { createHttpError, isPlainObject, assertUuid } = require('../utils/http');
+const { createHttpError, isPlainObject, assertUuid, runLongPoll } = require('../utils/http');
 
 const authenticate = async (req, res) => {
     if (!isPlainObject(req.body)) throw createHttpError(400, 'Dữ liệu xác thực thiết bị không hợp lệ');
@@ -35,7 +35,12 @@ const heartbeat = async (req, res) => {
     return res.json({ success: true, data });
 };
 
-const pendingCommands = async (req, res) => res.json({ success: true, data: await deviceApiService.listPendingCommands(req.device.id) });
+const pendingCommands = async (req, res) => runLongPoll(
+    req,
+    res,
+    25_000,
+    ({ waitMs, signal }) => deviceApiService.listPendingCommands(req.device.id, { waitMs, signal })
+);
 
 const accessEvent = async (req, res) => {
     const idempotencyKey = req.get('idempotency-key');

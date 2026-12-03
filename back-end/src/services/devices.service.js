@@ -4,6 +4,14 @@ const jwt = require('jsonwebtoken');
 const { supabase, listResource, getById, updateOne } = require('./resource.service');
 const { recordAudit } = require('./audit.service');
 const { createHttpError } = require('../utils/http');
+const { notifyDeviceCommand, getCommandTerminalSeq, waitForCommandTerminal } = require('../utils/commandBus');
+
+const DEVICE_VERIFY_CACHE_TTL_MS = 10_000;
+const deviceVerifyCache = new Map();
+
+const invalidateDeviceAuthCache = (deviceId) => {
+    if (deviceId) deviceVerifyCache.delete(deviceId);
+};
 
 const deviceSelect = 'id, device_code, device_name, location, status, door_state, door_state_updated_at, firmware_version, last_seen_at, is_active, created_at, updated_at';
 const jwtSecret = () => {
@@ -62,12 +70,14 @@ const rotateCredential = async (id, actorId) => {
         p_actor_id: actorId
     });
     if (error) throw require('./resource.service').databaseError(error, 'Không thể cấp lại thông tin xác thực thiết bị');
+    invalidateDeviceAuthCache(id);
     return { device: await getById('devices', data.id, deviceSelect), device_credential: credential };
 };
 
 const setDeviceActive = async (id, isActive, actorId) => {
     const { data, error } = await supabase.rpc('set_device_active', { p_device_id: id, p_is_active: isActive, p_actor_id: actorId });
     if (error) throw require('./resource.service').databaseError(error, 'Không thể cập nhật trạng thái thiết bị');
+    invalidateDeviceAuthCache(id);
     return getById('devices', data.id, deviceSelect);
 };
 
@@ -84,6 +94,7 @@ const createCommand = async ({ deviceId, command, actorId, payload = {} }) => {
         p_online_max_age_seconds: onlineThresholdSeconds
     });
     if (error) throw require('./resource.service').databaseError(error, 'Không thể xếp hàng lệnh thiết bị');
+    notifyDeviceCommand(deviceId);
     return row;
 };
 
@@ -96,21 +107,39 @@ const listDeviceCommands = async (deviceId, pagination) => {
     return { items: data || [], pagination: { page: pagination.page, limit: pagination.limit, total: count || 0 } };
 };
 
-const getCommand = async (id) => {
+const resolveExpiredCommand = async (id, data) => {
+    if (!['pending', 'sent'].includes(data.status) || !data.expires_at || Date.parse(data.expires_at) > Date.now()) {
+        return data;
+    }
+    const now = new Date().toISOString();
+    const { data: expired, error: expireError } = await supabase.from('device_commands').update({ status: 'expired' })
+        .eq('id', id).in('status', ['pending', 'sent']).lt('expires_at', now).select('*').maybeSingle();
+    if (expireError) throw require('./resource.service').databaseError(expireError);
+    if (expired) return expired;
+    const { data: current, error: currentError } = await supabase.from('device_commands').select('*').eq('id', id).maybeSingle();
+    if (currentError) throw require('./resource.service').databaseError(currentError);
+    return current || data;
+};
+
+const getCommand = async (id, { waitMs = 0, signal } = {}) => {
+    const seqBefore = getCommandTerminalSeq(id);
     const { data, error } = await supabase.from('device_commands').select('*').eq('id', id).maybeSingle();
     if (error) throw require('./resource.service').databaseError(error);
     if (!data) throw createHttpError(404, 'Không tìm thấy lệnh thiết bị');
-    if (['pending', 'sent'].includes(data.status) && data.expires_at && Date.parse(data.expires_at) <= Date.now()) {
-        const now = new Date().toISOString();
-        const { data: expired, error: expireError } = await supabase.from('device_commands').update({ status: 'expired' })
-            .eq('id', id).in('status', ['pending', 'sent']).lt('expires_at', now).select('*').maybeSingle();
-        if (expireError) throw require('./resource.service').databaseError(expireError);
-        if (expired) return expired;
-        const { data: current, error: currentError } = await supabase.from('device_commands').select('*').eq('id', id).maybeSingle();
-        if (currentError) throw require('./resource.service').databaseError(currentError);
-        return current || data;
+
+    let current = await resolveExpiredCommand(id, data);
+    const cappedWait = Math.min(15_000, Math.max(0, Number(waitMs) || 0));
+    if (cappedWait > 0 && ['pending', 'sent'].includes(current.status) && !signal?.aborted) {
+        const remainingMs = current.expires_at ? Math.max(0, Date.parse(current.expires_at) - Date.now() + 250) : cappedWait;
+        const effectiveWait = Math.min(cappedWait, remainingMs);
+        if (effectiveWait > 0 && getCommandTerminalSeq(id) === seqBefore) {
+            await waitForCommandTerminal(id, effectiveWait, signal);
+        }
+        const { data: refreshed, error: refreshError } = await supabase.from('device_commands').select('*').eq('id', id).maybeSingle();
+        if (refreshError) throw require('./resource.service').databaseError(refreshError);
+        if (refreshed) current = await resolveExpiredCommand(id, refreshed);
     }
-    return data;
+    return current;
 };
 
 const listDeviceEvents = async (deviceId, pagination) => {
@@ -148,6 +177,11 @@ const verifyDeviceToken = async (token, requestedDeviceId) => {
     }
     if (claims.type !== 'device' || claims.sub !== requestedDeviceId) throw createHttpError(401, 'Token không thuộc thiết bị này');
 
+    const cached = deviceVerifyCache.get(requestedDeviceId);
+    if (cached && cached.expiresAt > Date.now() && cached.credentialVersion === claims.credential_version) {
+        return { id: requestedDeviceId };
+    }
+
     const { data: device, error } = await supabase.from('devices')
         .select('id, device_token_hash, is_active').eq('id', requestedDeviceId).maybeSingle();
     if (error) throw require('./resource.service').databaseError(error, 'Không thể xác minh thiết bị');
@@ -155,8 +189,13 @@ const verifyDeviceToken = async (token, requestedDeviceId) => {
         ? crypto.createHash('sha256').update(device.device_token_hash).digest('hex')
         : '';
     if (!device || !device.is_active || claims.credential_version !== currentVersion) {
+        deviceVerifyCache.delete(requestedDeviceId);
         throw createHttpError(401, 'Thiết bị không hoạt động hoặc token đã bị thu hồi');
     }
+    deviceVerifyCache.set(requestedDeviceId, {
+        credentialVersion: currentVersion,
+        expiresAt: Date.now() + DEVICE_VERIFY_CACHE_TTL_MS
+    });
     return { id: device.id };
 };
 
@@ -175,5 +214,6 @@ module.exports = {
     getCommand,
     listDeviceEvents,
     authenticateDevice,
-    verifyDeviceToken
+    verifyDeviceToken,
+    invalidateDeviceAuthCache
 };

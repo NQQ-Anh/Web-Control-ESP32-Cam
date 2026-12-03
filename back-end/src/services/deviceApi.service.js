@@ -1,5 +1,9 @@
 const { supabase, databaseError, getById } = require('./resource.service');
 const { createHttpError } = require('../utils/http');
+const { getDeviceCommandSeq, waitForPendingCommands, notifyCommandTerminal } = require('../utils/commandBus');
+
+const EXPIRE_SWEEP_INTERVAL_MS = 15_000;
+const lastExpireSweepAt = new Map();
 
 const MAX_OFFLINE_CACHE_AGE_SECONDS = Math.min(900, Math.max(30, Number.parseInt(process.env.DEVICE_OFFLINE_MAX_AGE_SECONDS, 10) || 300));
 
@@ -77,26 +81,54 @@ const syncDevice = async (deviceId, sinceVersion) => {
     return response;
 };
 
-const listPendingCommands = async (deviceId) => {
+const fetchActiveCommands = async (deviceId) => {
     const now = new Date().toISOString();
-    const { error: expireError } = await supabase.from('device_commands').update({ status: 'expired' })
-        .eq('device_id', deviceId).in('status', ['pending', 'sent']).lt('expires_at', now);
-    if (expireError) throw databaseError(expireError, 'Không thể hết hạn lệnh cũ');
-
     const { data: commands, error } = await supabase.from('device_commands').select('*')
         .eq('device_id', deviceId).in('status', ['pending', 'sent']).gte('expires_at', now)
         .order('requested_at', { ascending: true }).limit(50);
     if (error) throw databaseError(error, 'Không thể lấy lệnh đang chờ');
+    return commands || [];
+};
 
-    const pendingIds = (commands || []).filter((command) => command.status === 'pending').map((command) => command.id);
+const markCommandsSent = async (deviceId, commands) => {
+    const pendingIds = commands.filter((command) => command.status === 'pending').map((command) => command.id);
     if (pendingIds.length) {
         const { error: sentError } = await supabase.from('device_commands').update({ status: 'sent' })
             .eq('device_id', deviceId).in('id', pendingIds).eq('status', 'pending');
         if (sentError) throw databaseError(sentError, 'Không thể đánh dấu lệnh đã gửi');
     }
+    return commands;
+};
+
+const listPendingCommands = async (deviceId, { waitMs = 0, signal } = {}) => {
+    const nowMs = Date.now();
+    const lastSweep = lastExpireSweepAt.get(deviceId) || 0;
+    if (nowMs - lastSweep >= EXPIRE_SWEEP_INTERVAL_MS) {
+        lastExpireSweepAt.set(deviceId, nowMs);
+        const { error: expireError } = await supabase.from('device_commands').update({ status: 'expired' })
+            .eq('device_id', deviceId).in('status', ['pending', 'sent']).lt('expires_at', new Date(nowMs).toISOString());
+        if (expireError) throw databaseError(expireError, 'Không thể hết hạn lệnh cũ');
+    }
+
+    const seqBefore = getDeviceCommandSeq(deviceId);
+    let commands = await fetchActiveCommands(deviceId);
+    if (commands.length) return markCommandsSent(deviceId, commands);
+
+    const cappedWait = Math.min(25_000, Math.max(0, Number(waitMs) || 0));
+    if (cappedWait > 0 && !signal?.aborted) {
+        let woken = getDeviceCommandSeq(deviceId) !== seqBefore;
+        if (!woken) {
+            woken = await waitForPendingCommands(deviceId, cappedWait, signal);
+        }
+        if (woken && !signal?.aborted) {
+            commands = await fetchActiveCommands(deviceId);
+            if (commands.length) return markCommandsSent(deviceId, commands);
+        }
+    }
+
     // Sent commands may be delivered more than once. Firmware must persist command IDs
     // and execute each ID at most once, then acknowledge it.
-    return commands || [];
+    return [];
 };
 
 const acknowledgeCommand = async (deviceId, commandId, body) => {
@@ -109,6 +141,17 @@ const acknowledgeCommand = async (deviceId, commandId, body) => {
     });
     if (error) throw databaseError(error, 'Không thể xác nhận kết quả lệnh');
     if (data?.status === 'expired') throw createHttpError(409, 'Lệnh đã hết hạn');
+
+    const reportedDoorState = body.response?.door_state;
+    if (data?.status === 'acknowledged' && ['locked', 'unlocked', 'unknown'].includes(reportedDoorState)) {
+        const now = new Date().toISOString();
+        const { error: doorErr } = await supabase.from('devices')
+            .update({ door_state: reportedDoorState, door_state_updated_at: now, last_seen_at: now, updated_at: now })
+            .eq('id', deviceId);
+        if (doorErr) throw databaseError(doorErr, 'Không thể cập nhật trạng thái cửa sau ACK');
+    }
+
+    notifyCommandTerminal(commandId);
     return data;
 };
 

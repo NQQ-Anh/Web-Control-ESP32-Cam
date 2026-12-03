@@ -75,12 +75,12 @@ static constexpr bool REPORT_DENIED_EVENTS = true;
 // =============================================================================
 // Luu y: GPIO 13, 14, 15 dung chung bus the nho microSD -> KHONG cam the SD.
 #define PIN_KHOA      13
-#define PIN_LED_XANH  14
-#define PIN_LED_DO    15
+#define PIN_LED_XANH  15
+#define PIN_LED_DO    14
 #define PIN_FLASH      4   // Den flash onboard (0 = tat)
 
-static constexpr uint8_t DOOR_UNLOCK_LEVEL = LOW;   // LOW = mo khoa
-static constexpr uint8_t DOOR_LOCK_LEVEL   = HIGH;  // HIGH = dong khoa
+static constexpr uint8_t DOOR_UNLOCK_LEVEL = HIGH;   // LOW = mo khoa
+static constexpr uint8_t DOOR_LOCK_LEVEL   = LOW;  // HIGH = dong khoa
 static constexpr uint8_t LED_ON_LEVEL      = HIGH;
 static constexpr uint8_t LED_OFF_LEVEL     = LOW;
 static constexpr uint8_t FLASH_DUTY        = 0;     // 0 = tat, 10..40 = sang nhe
@@ -114,20 +114,24 @@ static constexpr int   CAN_DAT_MAT     = 2;      // Can >= 2 khung dat chu_nha
 static constexpr uint32_t FACE_CONFIRM_TIMEOUT_MS = 3500;
 
 // --- F1: Long ban tay (PalmAlgorithm) ---
-static constexpr float NGUONG_BAN_TAY        = 0.15f; // Nguong cosine similarity (best >= 0.15)
+static constexpr float NGUONG_BAN_TAY        = 0.2f; // Nguong cosine similarity (best >= 0.15)
 static constexpr float NGUONG_MARGIN_BAN_TAY = 0.00f; // Tuy chon them khoang cach voi nguoi dung nhi (0 = tat)
 
 // Nguong phat hien co vat the / ban tay de kich hoat F1 khi tu dong quet:
-static constexpr float NGUONG_KHONG_CO_AI_DE_QUET_TAY = 0.75f; // khong_co_ai < 0.75 -> co doi tuong
-static constexpr int   NGUONG_CHUYEN_DONG_ROI         = 14;    // Chenh lech do sang trung binh vung 96x96
+static constexpr float NGUONG_KHONG_CO_AI_DE_QUET_TAY = 0.75f; // khong_co_ai < 0.75 -> nghi ngo co doi tuong
+static constexpr int   NGUONG_CHUYEN_DONG_ROI         = 18;    // Chenh lech vung 96x96 so voi nen tinh (canh trong)
+static constexpr int   NGUONG_CHUYEN_DONG_KHUNG       = 5;     // Chenh lech giua 2 khung lien tiep (phat hien chuyen dong)
+static constexpr int   NGUONG_MAU_DA_ROI              = 10;    // % toi thieu diem anh mau da (YCbCr) trong vung 96x96 de quet tay
+static constexpr bool  AUTO_SCAN_DEFAULT              = true;  // true = tu dong quet; go 'a' qua Serial de bat/tat nhanh
 
 // --- Thoi gian khoa/mo & bao loi ---
 static constexpr uint32_t THOI_GIAN_MO_SINH_TRAC_MS = 5000;   // Mo 5s khi nhan dien mat/tay
-static constexpr uint32_t THOI_GIAN_MO_TU_XA_MS     = 30000;  // Tu khoa sau 30s neu web khong gui lock
+static constexpr uint32_t THOI_GIAN_MO_TU_XA_MS     = 5000;  // Tu khoa sau 30s neu web khong gui lock
 static constexpr uint32_t THOI_GIAN_BAO_LOI_MS      = 1500;   // Den do bao loi 1.5s
 static constexpr uint32_t THOI_GIAN_TAM_KHOA_MS     = 60000;  // Tam khoa 60s neu sai lien tiep
 static constexpr int      SO_LAN_SAI_TOI_DA         = 5;
-static constexpr uint32_t SCAN_IDLE_DELAY_MS        = 150;
+static constexpr uint32_t SCAN_IDLE_DELAY_MS        = 350;    // Chu ky kiem tra khi ranh (ms)
+static constexpr uint32_t POST_UNLOCK_SETTLE_MS     = 1500;   // Cho on dinh khung hinh sau khi cua khoa lai
 
 // --- Mang & Dong bo Backend ---
 static constexpr uint32_t HEARTBEAT_MS     = 30000;

@@ -34,7 +34,20 @@ struct PendingAccessReport {
   float confidence = 0.0f;
 };
 
-struct DeniedEventItem {
+struct QueuedAccessEvent {
+  char userId[40] = {0};
+  char decision[12] = {0};
   char reason[64] = {0};
+  char occurredAt[28] = {0};
   float confidence = 0.0f;
+  uint32_t queuedAtMs = 0;
+};
+
+struct CachedUserAccess {
+  char userId[40] = {0};
+  bool used = false;
+  bool hasAllowPerm = false;
+  bool hasDenyPerm = false;
+  uint32_t allowValidUntilEpoch = 0; // 0 = khong gioi han thoi gian
+  bool hasCompletedEnrollment = false;
 };
