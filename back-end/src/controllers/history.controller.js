@@ -7,7 +7,9 @@ const parseFilters = (query) => {
     const filters = {};
     for (const field of ['user_id', 'device_id']) if (query[field]) filters[field] = assertUuid(query[field], field);
     if (query.event_type !== undefined) {
-        if (!['face', 'door_command'].includes(query.event_type)) throw createHttpError(400, 'event_type chỉ nhận face hoặc door_command');
+        if (!['face', 'palm', 'biometric', 'door_command'].includes(query.event_type)) {
+            throw createHttpError(400, 'event_type chỉ nhận face, palm, biometric hoặc door_command');
+        }
         filters.event_type = query.event_type;
     }
     if (query.result !== undefined) {

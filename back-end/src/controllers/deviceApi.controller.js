@@ -1,6 +1,9 @@
 const devicesService = require('../services/devices.service');
 const deviceApiService = require('../services/deviceApi.service');
-const { createHttpError, isPlainObject, assertUuid, runLongPoll } = require('../utils/http');
+const biometricsService = require('../services/biometrics.service');
+const streamHub = require('../utils/streamHub');
+const { parseSingleVectorPayload } = require('../utils/biometricVectors');
+const { createHttpError, isPlainObject, assertUuid } = require('../utils/http');
 
 const authenticate = async (req, res) => {
     if (!isPlainObject(req.body)) throw createHttpError(400, 'Dữ liệu xác thực thiết bị không hợp lệ');
@@ -35,12 +38,28 @@ const heartbeat = async (req, res) => {
     return res.json({ success: true, data });
 };
 
-const pendingCommands = async (req, res) => runLongPoll(
-    req,
-    res,
-    25_000,
-    ({ waitMs, signal }) => deviceApiService.listPendingCommands(req.device.id, { waitMs, signal })
-);
+const pendingCommands = async (req, res) => {
+    let waitMs = 0;
+    if (req.query.wait_ms !== undefined) {
+        const parsed = Number(req.query.wait_ms);
+        if (!Number.isFinite(parsed) || parsed < 0) throw createHttpError(400, 'wait_ms không hợp lệ');
+        waitMs = Math.min(25_000, Math.floor(parsed));
+    }
+    const abortController = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+        const result = await deviceApiService.pollDeviceChannel(req.device.id, { waitMs, signal: abortController.signal });
+        if (!res.writableEnded && !res.destroyed) {
+            return res.json({ success: true, data: result.commands, meta: result.meta });
+        }
+        return undefined;
+    } finally {
+        res.off('close', onClose);
+    }
+};
 
 const accessEvent = async (req, res) => {
     const idempotencyKey = req.get('idempotency-key');
@@ -48,10 +67,13 @@ const accessEvent = async (req, res) => {
         throw createHttpError(400, 'Idempotency-Key hợp lệ là bắt buộc');
     }
     if (!isPlainObject(req.body)) throw createHttpError(400, 'Sự kiện truy cập không hợp lệ');
-    const allowed = ['user_id', 'decision', 'confidence', 'reason', 'occurred_at'];
+    const allowed = ['user_id', 'decision', 'confidence', 'event_source', 'reason', 'occurred_at'];
     if (Object.keys(req.body).some((field) => !allowed.includes(field))) throw createHttpError(400, 'Sự kiện chứa trường không được hỗ trợ');
     if (!['allowed', 'denied'].includes(req.body.decision)) throw createHttpError(400, 'decision chỉ nhận allowed hoặc denied');
     if (req.body.user_id !== undefined && req.body.user_id !== null) assertUuid(req.body.user_id, 'user_id');
+    if (req.body.event_source !== undefined && !['face', 'palm'].includes(req.body.event_source)) {
+        throw createHttpError(400, 'event_source chỉ nhận face hoặc palm');
+    }
     if (req.body.confidence !== undefined && req.body.confidence !== null && (typeof req.body.confidence !== 'number' || !Number.isFinite(req.body.confidence) || req.body.confidence < 0 || req.body.confidence > 1)) {
         throw createHttpError(400, 'confidence phải nằm trong khoảng 0 đến 1');
     }
@@ -83,4 +105,64 @@ const enrollmentResult = async (req, res) => {
     return res.json({ success: true, data });
 };
 
-module.exports = { authenticate, sync, heartbeat, pendingCommands, accessEvent, acknowledge, enrollmentResult };
+const streamFrame = async (req, res) => {
+    const result = streamHub.publishFrame(req.device.id, req.body);
+    return res.json({ success: true, ...result });
+};
+
+const captureResult = async (req, res) => {
+    assertUuid(req.params.requestId, 'requestId');
+    if (!isPlainObject(req.body)) throw createHttpError(400, 'Kết quả chụp mẫu không hợp lệ');
+
+    const ok = req.body.ok !== false;
+    if (!ok) {
+        const matched = streamHub.completeCapture(req.device.id, req.params.requestId, {
+            ok: false,
+            error_message: typeof req.body.error_message === 'string' ? req.body.error_message : 'Không phát hiện được mẫu hợp lệ'
+        });
+        return res.json({ success: true, matched });
+    }
+
+    if (!['face', 'palm'].includes(req.body.modality)) {
+        throw createHttpError(400, 'modality chỉ nhận face hoặc palm');
+    }
+    const vector = parseSingleVectorPayload(req.body);
+    const quality = typeof req.body.quality === 'number' && Number.isFinite(req.body.quality)
+        ? Math.min(1, Math.max(0, req.body.quality))
+        : null;
+
+    const matched = streamHub.completeCapture(req.device.id, req.params.requestId, {
+        ok: true,
+        modality: req.body.modality,
+        dim: vector.length,
+        vector,
+        quality
+    });
+
+    return res.json({ success: true, matched });
+};
+
+const getBiometricSlot = async (req, res) => {
+    const format = req.query.format === 'json' ? 'json' : 'b64';
+    const data = await biometricsService.getDeviceSlotForEsp32(req.device.id, req.params.slotIndex, format);
+    return res.json({ success: true, data });
+};
+
+const syncOfflineSlot = async (req, res) => {
+    const data = await biometricsService.upsertOfflineSlotFromDevice(req.device.id, req.params.slotIndex, req.body);
+    return res.json({ success: true, data });
+};
+
+module.exports = {
+    authenticate,
+    sync,
+    heartbeat,
+    pendingCommands,
+    accessEvent,
+    acknowledge,
+    enrollmentResult,
+    streamFrame,
+    captureResult,
+    getBiometricSlot,
+    syncOfflineSlot
+};

@@ -11,7 +11,7 @@ static const char WIFI_PASSWORD[] = "87654321";
 static const char API_BASE_URL[] = "https://web-control-esp32-cam.onrender.com/api";
 static const char DEVICE_ID[] = "9cb7ac34-adfd-4785-ae43-023e321d2dcb";
 static const char DEVICE_CREDENTIAL[] = "T6iY_T_zQMbD-0_K0Rq4B-Mz-O65MkZLBtvhOi2CvmU";
-static const char FIRMWARE_VERSION[] = "2.1.0";
+static const char FIRMWARE_VERSION[] = "3.0.0";
 
 // Chung chi Root CA (PEM) xac thuc server HTTPS
 static const char ROOT_CA_CERT[] PROGMEM = R"PEM(
@@ -39,33 +39,28 @@ HMUfpIBvFSDJ3gyICh3WZlXi/EjJKSZp4A==
 )PEM";
 
 // =============================================================================
-// 2. PLACEHOLDER ANH XA USER_ID (UUID TREN WEB / SUPABASE access_users)
+// 2. CHINH SACH SINH TRAC HOC & DUNG LUONG LUU TRU TREN ESP32-CAM
 // =============================================================================
-// Dien UUID cua nguoi dung tu trang Quan tri Web (muc Nguoi dung -> Chi tiet,
-// hoac cot id trong bang access_users tren Supabase).
-//
-// Vi du dinh dang UUID hop le: "550e8400-e29b-41d4-a716-446655440000"
-// Giu nguyen "PASTE_..." doi voi vi tri chua su dung (vi du chi dung 2/4 ban tay).
+// Toi da 5 nguoi tren ESP32-CAM: Slot 0 = Chu nha, Slot 1..4 = Nguoi nha.
+// Du lieu vector duoc luu o LittleFS (/bio_slots.bin) va dong bo 2 chieu voi Web.
+static constexpr int MAX_BIO_SLOTS            = 5;
+static constexpr int MAX_SAMPLES_PER_MODALITY = 5;
 
-// UUID dai dien khi mo hinh khuon mat F2 nhan dien lop "chu_nha"
-static const char FACE_OWNER_USER_ID[] = "9010b218-0941-428e-bd97-26bf77107fa4";
+// Nguong mo cua theo dung yeu cau cau hinh:
+static constexpr float NGUONG_KHUON_MAT = 0.85f;
+static constexpr float NGUONG_BAN_TAY   = 0.80f;
 
-// UUID tuong ung 4 lop cua mo hinh long ban tay F1: person_01 .. person_04
-static const char *const PALM_USER_IDS[4] = {
-  "0a4682c3-f78d-4027-8abb-a29b6af37176", // person_01
-  "cc8a631d-805b-4557-9045-07b57e50b775", // person_02
-  "da46b856-15de-4ad6-a01e-a65253a46058", // person_03
-  "f71c6566-6b9e-4e01-90d2-1ba46f94f829"  // person_04
-};
+// Tich hop model esp-dl co san trong arduino-esp32 2.0.14 (1 = bat neu SDK co san)
+#define USE_ESP_DL_FACE_S8 1
 
 // Khi mat Wi-Fi / khong ket noi duoc Backend:
 // true = cho phep mo cua cuc bo (5s) neu sinh trac hoc hop le.
 static constexpr bool ALLOW_OFFLINE_LOCAL_UNLOCK = true;
 
-// Neu true: cho phep mo cua cuc bo ngay ca khi ban CHUA dien UUID vao
-// FACE_OWNER_USER_ID / PALM_USER_IDS (chi nen bat tam khi test ban mach).
-// Mac dinh false de tranh lop person_XX chua dung mo nham cua.
-static constexpr bool ALLOW_UNMAPPED_LOCAL_UNLOCK = false;
+// Failsafe khi Web da gui khoa (vo hieu hoa sinh trac hoc) nhung bi mat Wi-Fi:
+// Dem thoi gian mat Wi-Fi lien tuc, du 5 phut (300.000 ms) se tu bat lai sinh trac hoc
+// (hoac mo bang lenh Serial). Khi ket noi lai duoc Wi-Fi se tiep tuc vo hieu hoa neu Web van khoa.
+static constexpr uint32_t OFFLINE_LOCKDOWN_FAILSAFE_MS = 300000UL;
 
 // Gui su kien denied (nguoi la / ban tay khong khop) len nhat ky Web
 static constexpr bool REPORT_DENIED_EVENTS = true;
@@ -104,34 +99,22 @@ static constexpr uint8_t FLASH_DUTY        = 0;     // 0 = tat, 10..40 = sang nh
 #define PCLK_GPIO_NUM  22
 
 // =============================================================================
-// 4. THAM SO NHAN DIEN & THOI GIAN HOAT DONG
+// 4. THAM SO QUET TU DONG, STREAMING & THOI GIAN HOAT DONG
 // =============================================================================
-// --- F2: Khuon mat (Edge Impulse) ---
-static constexpr float NGUONG_CHU_NHA  = 0.85f;  // Xac suat lop chu_nha
-static constexpr float NGUONG_NGUOI_LA = 0.60f;  // Xac suat lop nguoi_la
-static constexpr int   CUA_SO_MAT      = 3;      // Xet toi da 3 khung lien tiep
-static constexpr int   CAN_DAT_MAT     = 2;      // Can >= 2 khung dat chu_nha
-static constexpr uint32_t FACE_CONFIRM_TIMEOUT_MS = 3500;
+static constexpr int  NGUONG_CHUYEN_DONG_ROI   = 18;    // Chenh lech vung trung tam so voi nen tinh
+static constexpr int  NGUONG_CHUYEN_DONG_KHUNG = 5;     // Chenh lech giua 2 khung lien tiep
+static constexpr int  NGUONG_MAU_DA_ROI        = 14;    // % toi thieu diem anh mau da (YCbCr) trong ROI tay
+static constexpr bool AUTO_SCAN_DEFAULT        = true;  // true = tu dong quet; go 'a' qua Serial de bat/tat
 
-// --- F1: Long ban tay (PalmAlgorithm) ---
-static constexpr float NGUONG_BAN_TAY        = 0.2f; // Nguong cosine similarity (best >= 0.15)
-static constexpr float NGUONG_MARGIN_BAN_TAY = 0.00f; // Tuy chon them khoang cach voi nguoi dung nhi (0 = tat)
-
-// Nguong phat hien co vat the / ban tay de kich hoat F1 khi tu dong quet:
-static constexpr float NGUONG_KHONG_CO_AI_DE_QUET_TAY = 0.75f; // khong_co_ai < 0.75 -> nghi ngo co doi tuong
-static constexpr int   NGUONG_CHUYEN_DONG_ROI         = 18;    // Chenh lech vung 96x96 so voi nen tinh (canh trong)
-static constexpr int   NGUONG_CHUYEN_DONG_KHUNG       = 5;     // Chenh lech giua 2 khung lien tiep (phat hien chuyen dong)
-static constexpr int   NGUONG_MAU_DA_ROI              = 10;    // % toi thieu diem anh mau da (YCbCr) trong vung 96x96 de quet tay
-static constexpr bool  AUTO_SCAN_DEFAULT              = true;  // true = tu dong quet; go 'a' qua Serial de bat/tat nhanh
-
-// --- Thoi gian khoa/mo & bao loi ---
+// --- Thoi gian khoa/mo, streaming & bao loi ---
 static constexpr uint32_t THOI_GIAN_MO_SINH_TRAC_MS = 5000;   // Mo 5s khi nhan dien mat/tay
-static constexpr uint32_t THOI_GIAN_MO_TU_XA_MS     = 5000;  // Tu khoa sau 30s neu web khong gui lock
+static constexpr uint32_t THOI_GIAN_MO_TU_XA_MS     = 5000;   // Tu dong khoa lai sau 5s khi Web mo khoa (van giu bat sinh trac)
 static constexpr uint32_t THOI_GIAN_BAO_LOI_MS      = 1500;   // Den do bao loi 1.5s
 static constexpr uint32_t THOI_GIAN_TAM_KHOA_MS     = 60000;  // Tam khoa 60s neu sai lien tiep
 static constexpr int      SO_LAN_SAI_TOI_DA         = 5;
-static constexpr uint32_t SCAN_IDLE_DELAY_MS        = 350;    // Chu ky kiem tra khi ranh (ms)
+static constexpr uint32_t SCAN_IDLE_DELAY_MS        = 220;    // Chu ky kiem tra khi ranh (ms)
 static constexpr uint32_t POST_UNLOCK_SETTLE_MS     = 1500;   // Cho on dinh khung hinh sau khi cua khoa lai
+static constexpr uint32_t STREAM_FRAME_INTERVAL_MS  = 180;    // ~5.5 FPS QVGA khi Web dang xem truc tiep
 
 // --- Mang & Dong bo Backend ---
 static constexpr uint32_t HEARTBEAT_MS     = 30000;

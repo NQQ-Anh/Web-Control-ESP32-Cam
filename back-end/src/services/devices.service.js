@@ -13,7 +13,7 @@ const invalidateDeviceAuthCache = (deviceId) => {
     if (deviceId) deviceVerifyCache.delete(deviceId);
 };
 
-const deviceSelect = 'id, device_code, device_name, location, status, door_state, door_state_updated_at, firmware_version, last_seen_at, is_active, created_at, updated_at';
+const deviceSelect = 'id, device_code, device_name, location, status, door_state, door_state_updated_at, biometric_enabled, biometric_updated_at, firmware_version, last_seen_at, is_active, created_at, updated_at';
 const jwtSecret = () => {
     const secret = process.env.DEVICE_TOKEN_SECRET || process.env.DEVICE_JWT_SECRET;
     if (!secret || secret.length < 32) throw createHttpError(503, 'Xác thực thiết bị chưa được cấu hình trên máy chủ');
@@ -202,7 +202,7 @@ const verifyDeviceToken = async (token, requestedDeviceId) => {
 module.exports = {
     listDevices,
     getDevice: (id) => getById('devices', id, deviceSelect),
-    getDeviceStatus: async (id) => getById('devices', id, 'id, device_code, device_name, status, door_state, door_state_updated_at, last_seen_at, is_active'),
+    getDeviceStatus: async (id) => getById('devices', id, 'id, device_code, device_name, status, door_state, door_state_updated_at, biometric_enabled, biometric_updated_at, last_seen_at, is_active'),
     createDevice,
     updateDevice,
     setDeviceStatus,

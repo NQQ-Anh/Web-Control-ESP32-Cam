@@ -9,9 +9,10 @@ import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
 import {
   ArrowDownToLine, ChevronLeft, ChevronRight, CircleAlert,
-  Cpu, Eye, KeyRound, Pencil, Plus, RefreshCw, RotateCw,
+  Cpu, Eye, Fingerprint, KeyRound, Pencil, Plus, RefreshCw, RotateCw,
   Search, ShieldCheck, Trash2, UserRound, X, LockKeyhole,
 } from '@lucide/vue'
+import BiometricEnrollDialog from '../components/BiometricEnrollDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -31,6 +32,7 @@ const search = ref('')
 const filter = ref('')
 const eventFilters = reactive({ user_id: '', device_id: '', event_type: '', from: '', to: '' })
 const dialogOpen = ref(false)
+const bioEnrollOpen = ref(false)
 const credentialOpen = ref(false)
 const credential = ref('')
 const credentialDeviceId = ref('')
@@ -40,13 +42,13 @@ const options = reactive({ users: [], devices: [] })
 
 const configs = {
   users: {
-    title: 'Người được cấp quyền', eyebrow: 'QUẢN LÝ NGƯỜI DÙNG', description: 'Danh sách người dùng được nhận diện và cấp quyền ra vào.', endpoint: '/users', createLabel: 'Thêm người dùng', createAllowed: true, filter: 'is_active',
-    columns: [{ label: 'Người dùng', key: 'primary', sub: 'employee_code' }, { label: 'Email', key: 'email' }, { label: 'Phòng ban', key: 'department' }, { label: 'Trạng thái', key: 'is_active', type: 'boolean' }, { label: 'Ngày tạo', key: 'created_at', type: 'date' }],
-    fields: [{ key: 'employee_code', label: 'Mã nhân viên' }, { key: 'full_name', label: 'Họ và tên', required: true }, { key: 'email', label: 'Email', type: 'email' }, { key: 'phone', label: 'Số điện thoại', type: 'tel' }, { key: 'department', label: 'Phòng ban' }, { key: 'avatar_url', label: 'URL ảnh đại diện', type: 'url' }, { key: 'notes', label: 'Ghi chú', type: 'textarea' }],
+    title: 'Người được cấp quyền', eyebrow: 'QUẢN LÝ NGƯỜI DÙNG', description: 'Danh sách chủ nhà và người nhà được nhận diện & cấp quyền ra vào.', endpoint: '/users', createLabel: 'Thêm người dùng', createAllowed: true, filter: 'is_active',
+    columns: [{ label: 'Người dùng', key: 'primary', sub: 'employee_code' }, { label: 'Vai trò', key: 'member_role', type: 'status' }, { label: 'Email', key: 'email' }, { label: 'Phòng ban', key: 'department' }, { label: 'Trạng thái', key: 'is_active', type: 'boolean' }, { label: 'Ngày tạo', key: 'created_at', type: 'date' }],
+    fields: [{ key: 'employee_code', label: 'Mã thành viên' }, { key: 'full_name', label: 'Họ và tên', required: true }, { key: 'member_role', label: 'Vai trò gia đình', type: 'select', options: [{ label: 'Chủ nhà', value: 'owner' }, { label: 'Người nhà', value: 'member' }], required: true }, { key: 'email', label: 'Email', type: 'email' }, { key: 'phone', label: 'Số điện thoại', type: 'tel' }, { key: 'department', label: 'Phòng ban / Quan hệ' }, { key: 'avatar_url', label: 'URL ảnh đại diện', type: 'url' }, { key: 'notes', label: 'Ghi chú', type: 'textarea' }],
   },
   devices: {
-    title: 'Thiết bị', eyebrow: 'QUẢN LÝ THIẾT BỊ', description: 'Theo dõi kết nối, firmware và lệnh của từng ESP32-CAM.', endpoint: '/devices', createLabel: 'Thêm thiết bị', createAllowed: true, filter: 'status',
-    columns: [{ label: 'Thiết bị', key: 'primary', sub: 'device_code' }, { label: 'Vị trí', key: 'location' }, { label: 'Trạng thái', key: 'status', type: 'status' }, { label: 'Firmware', key: 'firmware_version' }, { label: 'Heartbeat gần nhất', key: 'last_seen_at', type: 'date' }],
+    title: 'Thiết bị', eyebrow: 'QUẢN LÝ THIẾT BỊ', description: 'Theo dõi kết nối, sinh trắc học, firmware và lệnh của từng ESP32-CAM.', endpoint: '/devices', createLabel: 'Thêm thiết bị', createAllowed: true, filter: 'status',
+    columns: [{ label: 'Thiết bị', key: 'primary', sub: 'device_code' }, { label: 'Vị trí', key: 'location' }, { label: 'Trạng thái', key: 'status', type: 'status' }, { label: 'Sinh trắc', key: 'biometric_enabled', type: 'biometric' }, { label: 'Firmware', key: 'firmware_version' }, { label: 'Heartbeat gần nhất', key: 'last_seen_at', type: 'date' }],
     fields: [{ key: 'device_code', label: 'Mã thiết bị', required: true }, { key: 'device_name', label: 'Tên thiết bị', required: true }, { key: 'location', label: 'Vị trí' }, { key: 'firmware_version', label: 'Phiên bản firmware' }],
   },
   enrollments: {
@@ -86,8 +88,8 @@ const valueOf = (row, key) => ({
   primary: row.record_type === 'device_command' ? commandLabel(row.command) : (row.full_name || row.device_name || row.access_users?.full_name || row.actor_name || row.employee_code || '—'),
   employee_code: row.record_type === 'device_command' ? row.actor_name : (row.employee_code || row.access_users?.employee_code),
   device_name: row.devices?.device_name || row.device_name || row.devices?.device_code,
-  event_type: row.event_type === 'DOOR_COMMAND' ? 'Lệnh điều khiển cửa' : 'Sự kiện ra vào',
-  source: row.source,
+  event_type: row.event_type === 'DOOR_COMMAND' ? 'Lệnh điều khiển cửa' : row.event_type === 'PALM_ACCESS_EVENT' ? 'Nhận diện lòng bàn tay' : 'Nhận diện khuôn mặt',
+  source: row.event_source && row.event_source !== 'web' ? `${row.source} (${statusLabel(row.event_source)})` : row.source,
 }[key] ?? row[key])
 
 const load = async () => {
@@ -137,6 +139,7 @@ const resetForm = () => {
     form.valid_from = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
     form.is_allowed = true
   }
+  if (resource.value === 'users') form.member_role = 'member'
   if (resource.value === 'admins') form.role = 'viewer'
 }
 
@@ -339,6 +342,15 @@ onMounted(async () => { await loadOptions(); await load() })
           </template><span>Xuất CSV</span>
         </Button>
         <Button
+          v-if="resource === 'users' && canWrite"
+          class="button-secondary"
+          @click="bioEnrollOpen = true"
+        >
+          <template #icon>
+            <Fingerprint :size="16" />
+          </template><span>Đăng ký người & sinh trắc</span>
+        </Button>
+        <Button
           v-if="config.createAllowed && canWrite"
           class="button-primary"
           @click="openCreate"
@@ -378,7 +390,7 @@ onMounted(async () => { await loadOptions(); await load() })
         <template v-if="resource === 'events'">
           <Select
             v-model="eventFilters.event_type"
-            :options="[{ label: 'Tất cả loại sự kiện', value: '' }, { label: 'Sự kiện ra vào', value: 'face' }, { label: 'Lệnh điều khiển cửa', value: 'door_command' }]"
+            :options="[{ label: 'Tất cả loại sự kiện', value: '' }, { label: 'Tất cả sinh trắc học', value: 'biometric' }, { label: 'Nhận diện khuôn mặt', value: 'face' }, { label: 'Nhận diện lòng bàn tay', value: 'palm' }, { label: 'Lệnh điều khiển cửa', value: 'door_command' }]"
             option-label="label"
             option-value="value"
             class="filter-select"
@@ -495,6 +507,11 @@ onMounted(async () => { await loadOptions(); await load() })
                   :severity="statusSeverity(row[column.key])"
                 />
                 <Tag
+                  v-else-if="column.type === 'biometric'"
+                  :value="row.biometric_enabled === false ? 'Đã khóa' : 'Đang bật'"
+                  :severity="row.biometric_enabled === false ? 'danger' : 'success'"
+                />
+                <Tag
                   v-else-if="column.type === 'boolean' || column.type === 'permission'"
                   :value="column.type === 'permission' ? (row.is_allowed ? 'Cho phép' : 'Từ chối') : (row.is_active ? 'Hoạt động' : 'Đã khóa')"
                   :severity="column.type === 'permission' ? statusSeverity(row.is_allowed ? 'allowed' : 'denied') : statusSeverity(row.is_active ? 'active' : 'inactive')"
@@ -543,8 +560,8 @@ onMounted(async () => { await loadOptions(); await load() })
                 <template v-if="resource === 'devices' && canWrite">
                   <button
                     class="row-icon-action row-action-command"
-                    title="Khóa cửa từ xa"
-                    aria-label="Khóa cửa từ xa"
+                    title="Khóa cửa & Tắt sinh trắc"
+                    aria-label="Khóa cửa & Tắt sinh trắc"
                     :disabled="!row.is_active || row.status !== 'online'"
                     @click="issueCommand(row, 'lock')"
                   >
@@ -568,8 +585,8 @@ onMounted(async () => { await loadOptions(); await load() })
                   </button>
                   <button
                     class="row-icon-action row-action-unlock"
-                    title="Mở cửa từ xa"
-                    aria-label="Mở cửa từ xa"
+                    title="Mở cửa & Bật sinh trắc"
+                    aria-label="Mở cửa & Bật sinh trắc"
                     :disabled="!row.is_active || row.status !== 'online'"
                     @click="issueCommand(row, 'unlock')"
                   >
@@ -771,5 +788,9 @@ onMounted(async () => { await loadOptions(); await load() })
         </div>
       </div>
     </Dialog>
+    <BiometricEnrollDialog
+      v-model:visible="bioEnrollOpen"
+      @saved="load"
+    />
   </div>
 </template>

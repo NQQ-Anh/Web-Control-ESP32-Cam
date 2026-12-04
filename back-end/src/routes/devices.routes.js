@@ -5,6 +5,9 @@ const authorize = require('../middlewares/role.middleware');
 const { asyncHandler } = require('../utils/http');
 const controller = require('../controllers/devices.controller');
 
+// MJPEG stream dùng token query ngắn hạn vì thẻ <img> không gửi header Authorization.
+router.get('/:id/stream', asyncHandler(controller.stream));
+
 router.use(authenticate);
 router.get('/', asyncHandler(controller.list));
 router.get('/:id/status', asyncHandler(controller.status));
@@ -14,6 +17,11 @@ router.put('/:id', authorize('admin', 'operator'), asyncHandler(controller.updat
 router.patch('/:id/status', authorize('admin', 'operator'), asyncHandler(controller.setStatus));
 router.patch('/:id/active', authorize('admin', 'operator'), asyncHandler(controller.setActive));
 router.post('/:id/credentials/rotate', authorize('admin'), asyncHandler(controller.rotateCredential));
+router.post('/:id/stream-token', asyncHandler(controller.createStreamToken));
+router.get('/:id/biometrics', asyncHandler(controller.listBiometrics));
+router.post('/:id/biometrics/capture', authorize('admin', 'operator'), asyncHandler(controller.captureBiometric));
+router.put('/:id/biometrics/slots/:slotIndex', authorize('admin', 'operator'), asyncHandler(controller.saveBiometricSlot));
+router.delete('/:id/biometrics/slots/:slotIndex', authorize('admin', 'operator'), asyncHandler(controller.deleteBiometricSlot));
 router.get('/:id/events', asyncHandler(controller.listEvents));
 router.get('/:id/commands', asyncHandler(controller.listCommands));
 router.post('/:id/commands', authorize('admin', 'operator'), asyncHandler(controller.createCommand));

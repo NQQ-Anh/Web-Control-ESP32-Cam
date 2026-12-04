@@ -29,6 +29,11 @@ Các endpoint sau yêu cầu `Authorization: Bearer <Supabase access token>`, tr
 | GET/POST/PUT/PATCH status/DELETE | `/users` và `/users/:id` | Đọc: mọi role; ghi: admin/operator | DELETE vô hiệu hóa mềm |
 | GET | `/devices/:id/status` | Đã đăng nhập | Trạng thái kết nối, cửa được báo gần nhất và heartbeat |
 | GET/POST/PUT/PATCH status/active/DELETE | `/devices` và `/devices/:id` | Đọc: mọi role; ghi: admin/operator | DELETE vô hiệu hóa; `/active` cho kích hoạt lại |
+| POST | `/devices/:id/stream-token` | Đã đăng nhập | Cấp JWT ngắn hạn (5 phút) để thẻ `<img>` xem MJPEG stream |
+| GET | `/devices/:id/stream?token=...` | Stream token | MJPEG stream (`multipart/x-mixed-replace`) từ ESP32-CAM (tối đa 2 viewer/thiết bị) |
+| GET | `/devices/:id/biometrics` | Đã đăng nhập | Danh sách 5 slot sinh trắc học (Slot 0 Chủ nhà, Slot 1..4 Người nhà) |
+| POST | `/devices/:id/biometrics/capture` | Admin/Operator | Yêu cầu ESP32-CAM chụp & trích vector (`modality: face|palm`, `slot_index?`) |
+| PUT/DELETE | `/devices/:id/biometrics/slots/:slotIndex` | Admin/Operator | Lưu người dùng + mẫu vector mặt/tay (tối đa 5 mẫu/loại) hoặc xóa slot |
 | POST | `/devices/:id/credentials/rotate` | Admin | Credential cũ bị thu hồi ngay; raw token chỉ trả một lần |
 | GET/POST | `/devices/:id/commands` | Đọc: mọi role; tạo: admin/operator | `command`: `unlock`, `lock`, `sync_permissions`, `restart`; `lock` cần migration mới |
 | GET | `/devices/:id/events` | Đã đăng nhập | Lịch sử thiết bị, chỉ đọc |
@@ -134,6 +139,18 @@ Content-Type: application/json
 - Lệnh điều khiển từ web dùng `POST /devices/:id/commands` với `{ "command": "unlock" }` hoặc `{ "command": "lock" }`. Cả hai chỉ được xếp hàng khi thiết bị online; server không tự gửi lại lệnh khi chưa rõ kết quả.
 - Firmware cần nhận command `lock`, thực thi khóa cửa và ACK sau khi phần cứng hoàn tất. Gửi `door_state` trong heartbeat để web hiển thị trạng thái khóa/mở vật lý được báo gần nhất. Nếu chưa có cảm biến trạng thái, gửi `unknown` thay vì suy đoán.
 - `POST /device/enrollments/:id/result` nhận `completed|failed`. Chỉ thiết bị đã gắn enrollment mới cập nhật được kết quả. Backend không nhận template sinh trắc học.
+
+## Tối ưu bộ nhớ Server (512 MB RAM)
+
+- Toàn bộ xử lý ảnh và trích xuất vector khuôn mặt / lòng bàn tay chạy trực tiếp trên ESP32-CAM; backend chỉ relay MJPEG đơn khung (tối đa 64 KB JPEG/thiết bị, giải phóng Buffer ngay khi `viewers === 0`) và lưu JSON vector nhỏ trong Supabase.
+- Khuyến nghị khởi chạy Node.js trên server 512 MB RAM với: `node --max-old-space-size=320 server.js`.
+
+### 6. Streaming, Chụp mẫu từ xa & Đồng bộ Biometric Vectors
+
+- `POST /api/device/stream/frame` (`Content-Type: image/jpeg` hoặc `application/octet-stream`, tối đa 64 KB; miễn `apiLimiter`): ESP32 đẩy frame QVGA khi `meta.stream_active === true` trong phản hồi `GET /api/device/commands/pending`.
+- `POST /api/device/capture/:requestId/result`: ESP32 trả vector đã trích xuất (`vector_b64` hoặc `vector[]`, `dim`, `quality`, `modality`) cho phiên chụp từ Web.
+- `GET /api/device/biometrics/slots/:slotIndex`: ESP32 tải vector base64 của 1 slot khi đồng bộ 2 chiều từ Web.
+- `POST /api/device/biometrics/slots/:slotIndex`: ESP32 đẩy slot đăng ký offline qua Serial Monitor lên Web/Supabase (tạo hoặc liên kết `access_users` + `access_permissions` + `face_enrollments completed`).
 
 ### Timestamp/nonce và triển khai nhiều instance
 

@@ -1,7 +1,7 @@
 const usersService = require('../services/users.service');
 const { createHttpError, isPlainObject, parsePagination, assertUuid } = require('../utils/http');
 
-const allowedFields = ['employee_code', 'full_name', 'email', 'phone', 'department', 'avatar_url', 'notes'];
+const allowedFields = ['employee_code', 'full_name', 'email', 'phone', 'department', 'member_role', 'avatar_url', 'notes'];
 
 const parseUserPayload = (body, partial = false) => {
     if (!isPlainObject(body)) throw createHttpError(400, 'Dữ liệu người dùng không hợp lệ');
@@ -21,6 +21,7 @@ const parseUserPayload = (body, partial = false) => {
         const maxLength = field === 'notes' ? 2000 : field === 'avatar_url' ? 2048 : 255;
         if (trimmed.length > maxLength) throw createHttpError(400, `${field} vượt quá độ dài cho phép`);
         if (field === 'full_name' && !trimmed) throw createHttpError(400, 'Họ tên không được để trống');
+        if (field === 'member_role' && !['owner', 'member'].includes(trimmed)) throw createHttpError(400, 'member_role chỉ nhận owner hoặc member');
         if (field === 'email' && trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) throw createHttpError(400, 'Email không hợp lệ');
         if (field === 'avatar_url' && trimmed) {
             let url;

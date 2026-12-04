@@ -7,7 +7,9 @@ import { formatDate, statusLabel, statusSeverity } from '../utils/formatters'
 import { waitForCommand } from '../utils/commandTracking'
 import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
-import { ArrowLeft, ArrowRight, CircleAlert, Clock3, Cpu, Fingerprint, KeyRound, LockKeyhole, RotateCw, ShieldCheck, Wifi, WifiOff } from '@lucide/vue'
+import { ArrowLeft, ArrowRight, CircleAlert, Clock3, Cpu, Fingerprint, KeyRound, LockKeyhole, Plus, RotateCw, ShieldCheck, Trash2, Video, Wifi, WifiOff } from '@lucide/vue'
+import DeviceStreamPanel from '../components/DeviceStreamPanel.vue'
+import BiometricEnrollDialog from '../components/BiometricEnrollDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -21,6 +23,9 @@ const events = ref([])
 const permissions = ref([])
 const enrollments = ref([])
 const commands = ref([])
+const bioSlots = ref([])
+const enrollDialogOpen = ref(false)
+const enrollTargetSlot = ref(0)
 const credential = ref('')
 const credentialOpen = ref(false)
 let refreshTimer
@@ -36,11 +41,13 @@ const detailRows = computed(() => {
   if (!record.value) return []
   const r = record.value
   if (resource.value === 'users') return [
+    ['Vai trò thành viên', statusLabel(r.member_role || 'member')],
     ['Mã nhân viên', r.employee_code], ['Email', r.email], ['Số điện thoại', r.phone], ['Phòng ban', r.department],
     ['Trạng thái', statusLabel(r.is_active ? 'active' : 'inactive')], ['Tạo lúc', formatDate(r.created_at)], ['Cập nhật lúc', formatDate(r.updated_at)], ['Ghi chú', r.notes],
   ]
   if (resource.value === 'devices') return [
     ['Mã thiết bị', r.device_code], ['Vị trí', r.location], ['Trạng thái kết nối', statusLabel(r.status)], ['Trạng thái cửa báo gần nhất', statusLabel(r.door_state)],
+    ['Sinh trắc học', r.biometric_enabled === false ? 'Đang vô hiệu hóa (Khóa Web)' : 'Đang hoạt động'],
     ['Cập nhật trạng thái cửa', formatDate(r.door_state_updated_at)], ['Hoạt động', r.is_active ? 'Có' : 'Không'],
     ['Firmware', r.firmware_version], ['Heartbeat gần nhất', formatDate(r.last_seen_at)], ['Tạo lúc', formatDate(r.created_at)], ['Cập nhật lúc', formatDate(r.updated_at)],
   ]
@@ -68,12 +75,14 @@ const load = async (silent = false) => {
       enrollments.value = enrollmentResponse.data.data
     }
     if (resource.value === 'devices') {
-      const [eventResponse, commandResponse] = await Promise.all([
+      const [eventResponse, commandResponse, bioResponse] = await Promise.all([
         api.get(`/devices/${route.params.id}/events`, { params: { limit: 8 } }),
         api.get(`/devices/${route.params.id}/commands`, { params: { limit: 8 } }),
+        api.get(`/devices/${route.params.id}/biometrics`),
       ])
       events.value = eventResponse.data.data
       commands.value = commandResponse.data.data
+      bioSlots.value = bioResponse.data.data?.slots || []
     }
   } catch (requestError) { error.value = apiMessage(requestError, 'Không thể tải chi tiết') }
   finally { if (!silent) loading.value = false }
@@ -110,14 +119,27 @@ const ask = (header, message, label, action, danger = false, trackCommand = fals
 })
 
 const issueCommand = (command) => {
-  const labels = { unlock: 'Mở cửa từ xa', lock: 'Khóa cửa từ xa', sync_permissions: 'Đồng bộ quyền', restart: 'Khởi động lại thiết bị' }
+  const labels = { unlock: 'Mở cửa & Bật sinh trắc', lock: 'Khóa cửa & Tắt sinh trắc', sync_permissions: 'Đồng bộ quyền', restart: 'Khởi động lại thiết bị' }
   const message = command === 'unlock'
-    ? `Xác nhận gửi lệnh mở cửa đến “${record.value.device_name}” tại ${record.value.location || 'vị trí chưa khai báo'}? Lệnh hết hạn sau 30 giây. Chỉ xác nhận thành công sau ACK từ ESP32-CAM.`
+    ? `Xác nhận gửi lệnh mở cửa đến “${record.value.device_name}” và kích hoạt lại nhận diện khuôn mặt / lòng bàn tay? Lệnh hết hạn sau 30 giây và chỉ hoàn tất sau ACK.`
     : command === 'lock'
-      ? `Xác nhận gửi lệnh khóa cửa đến “${record.value.device_name}”? Thiết bị phải đang trực tuyến; lệnh hết hạn sau 30 giây và chỉ hoàn tất sau ACK.`
+      ? `Xác nhận gửi lệnh khóa cửa đến “${record.value.device_name}”? Chế độ này sẽ vô hiệu hóa mở khóa bằng khuôn mặt / lòng bàn tay cho đến khi Web gửi Mở cửa (trừ failsafe sau 5 phút mất Wi-Fi hoặc lệnh Serial).`
       : `Xác nhận gửi lệnh “${labels[command]}” đến thiết bị này?`
   ask(labels[command], message, 'Gửi lệnh', () => api.post(`/devices/${record.value.id}/commands`, { command }), ['unlock', 'lock'].includes(command), true)
 }
+
+const openSlotEnroll = (slotIdx) => {
+  enrollTargetSlot.value = slotIdx
+  enrollDialogOpen.value = true
+}
+
+const deleteBioSlot = (slot) => ask(
+  `Xóa sinh trắc học Slot ${slot.slot_index}`,
+  `Xóa dữ liệu khuôn mặt và lòng bàn tay của “${slot.user?.full_name || 'người dùng này'}” khỏi ESP32-CAM?`,
+  'Xóa slot',
+  () => api.delete(`/devices/${record.value.id}/biometrics/slots/${slot.slot_index}`),
+  true,
+)
 
 const setActive = () => ask(record.value.is_active ? 'Vô hiệu hóa thiết bị' : 'Kích hoạt thiết bị', record.value.is_active ? 'Thiết bị sẽ ngừng xác thực và lệnh đang chờ sẽ hết hạn.' : 'Thiết bị sẽ được kích hoạt lại ở trạng thái ngoại tuyến.', record.value.is_active ? 'Vô hiệu hóa' : 'Kích hoạt', () => api.patch(`/devices/${record.value.id}/active`, { is_active: !record.value.is_active }), record.value.is_active)
 const setStatus = (status) => ask('Cập nhật trạng thái', `Đặt trạng thái thiết bị thành “${statusLabel(status)}”?`, 'Cập nhật', () => api.patch(`/devices/${record.value.id}/status`, { status }))
@@ -157,7 +179,12 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
         <Tag
           :value="statusLabel(record.status)"
           :severity="statusSeverity(record.status)"
-        /><span
+        />
+        <Tag
+          :value="record.biometric_enabled === false ? 'Sinh trắc đang tắt' : 'Sinh trắc đang bật'"
+          :severity="record.biometric_enabled === false ? 'danger' : 'success'"
+        />
+        <span
           class="detail-active"
           :class="record.is_active ? 'is-active' : 'is-inactive'"
         >{{ record.is_active ? 'Đang kích hoạt' : 'Đã vô hiệu hóa' }}</span>
@@ -235,7 +262,7 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
           >
             <template #icon>
               <KeyRound :size="16" />
-            </template><span>Mở cửa từ xa</span>
+            </template><span>Mở cửa & Bật sinh trắc</span>
           </Button>
           <Button
             class="button-danger-outline"
@@ -244,7 +271,7 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
           >
             <template #icon>
               <LockKeyhole :size="16" />
-            </template><span>Khóa cửa từ xa</span>
+            </template><span>Khóa cửa & Tắt sinh trắc</span>
           </Button>
           <Button
             class="button-secondary"
@@ -295,6 +322,86 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
               />
             </template><span>{{ record.is_active ? 'Vô hiệu hóa' : 'Kích hoạt lại' }}</span>
           </Button>
+        </div>
+      </section>
+
+      <section
+        v-if="resource === 'devices'"
+        class="panel related-panel"
+      >
+        <div class="panel-heading">
+          <div><h2>Camera trực tiếp (Live Stream)</h2><p>Chỉ truyền hình ảnh khi bạn nhấn Xem trực tiếp nhằm tiết kiệm RAM cho thiết bị và server.</p></div><Video
+            :size="18"
+            class="heading-icon"
+          />
+        </div>
+        <div class="stream-panel-body">
+          <DeviceStreamPanel
+            :device-id="record.id"
+            :online="Boolean(record.is_active && record.status === 'online')"
+          />
+        </div>
+      </section>
+
+      <section
+        v-if="resource === 'devices'"
+        class="panel related-panel"
+      >
+        <div class="panel-heading">
+          <div><h2>Sinh trắc học trên ESP32-CAM (tối đa 5 người)</h2><p>Slot 0 dành cho Chủ nhà; Slot 1–4 dành cho Người nhà. Mỗi loại lưu tối đa 5 mẫu vector.</p></div>
+          <Button
+            v-if="canOperate"
+            class="button-primary"
+            @click="openSlotEnroll(bioSlots.find((s) => !s.occupied)?.slot_index ?? 0)"
+          >
+            <template #icon>
+              <Plus :size="15" />
+            </template><span>Đăng ký khuôn mặt & tay</span>
+          </Button>
+        </div>
+        <div class="bio-slot-list">
+          <div
+            v-for="slot in bioSlots"
+            :key="slot.slot_index"
+            class="bio-slot-row"
+          >
+            <div class="bio-slot-main">
+              <div class="bio-slot-badges">
+                <Tag
+                  :value="slot.slot_index === 0 ? 'Slot 0 · Chủ nhà' : `Slot ${slot.slot_index} · Người nhà`"
+                  :severity="slot.slot_index === 0 ? 'info' : 'secondary'"
+                />
+                <Tag
+                  v-if="slot.occupied && slot.source"
+                  :value="statusLabel(slot.source)"
+                  severity="secondary"
+                />
+              </div>
+              <strong>{{ slot.occupied ? (slot.user?.full_name || 'Chưa đặt tên') : 'Vị trí còn trống' }}</strong>
+              <small v-if="slot.occupied">Khuôn mặt: {{ slot.face_count }}/5 mẫu · Lòng bàn tay: {{ slot.palm_count }}/5 mẫu · Đồng bộ lúc {{ formatDate(slot.updated_at) }}</small>
+              <small v-else>Chưa đăng ký dữ liệu cho vị trí này.</small>
+            </div>
+            <div
+              v-if="canOperate"
+              class="bio-slot-actions"
+            >
+              <Button
+                class="button-secondary"
+                :label="slot.occupied ? 'Cập nhật mẫu' : 'Đăng ký'"
+                @click="openSlotEnroll(slot.slot_index)"
+              />
+              <Button
+                v-if="slot.occupied"
+                class="button-danger-outline"
+                aria-label="Xóa slot"
+                @click="deleteBioSlot(slot)"
+              >
+                <template #icon>
+                  <Trash2 :size="14" />
+                </template>
+              </Button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -473,5 +580,13 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
         </div>
       </div>
     </Dialog>
+    <BiometricEnrollDialog
+      v-if="resource === 'devices' && record"
+      v-model:visible="enrollDialogOpen"
+      :device-id="record.id"
+      :initial-slot="enrollTargetSlot"
+      :existing-slots="bioSlots"
+      @saved="load(true)"
+    />
   </div>
 </template>

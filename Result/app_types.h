@@ -1,5 +1,10 @@
 #pragma once
 #include <Arduino.h>
+#include "config.h"
+
+static constexpr int MAX_FACE_VEC_DIM = 512;
+static constexpr int PALM_VEC_DIM     = 160;
+static constexpr int BIO_PATCH_SIDE   = 64;
 
 enum DoorMode {
   DOOR_LOCKED = 0,
@@ -14,10 +19,51 @@ enum TrangThai {
   TT_TAM_KHOA
 };
 
-struct KetQuaMat {
-  float pChuNha = 0.0f;
-  float pNguoiLa = 0.0f;
-  float pKhongCoAi = 0.0f;
+enum BioModality {
+  BIO_FACE = 0,
+  BIO_PALM = 1
+};
+
+struct BioSlot {
+  bool occupied;
+  bool isOwner;
+  bool dirty;
+  uint64_t version;
+  char userId[40];
+  char name[48];
+  uint16_t faceDim;
+  uint8_t faceCount;
+  float faceSamples[MAX_SAMPLES_PER_MODALITY][MAX_FACE_VEC_DIM];
+  uint16_t palmDim;
+  uint8_t palmCount;
+  float palmSamples[MAX_SAMPLES_PER_MODALITY][PALM_VEC_DIM];
+};
+
+struct BioMatchResult {
+  bool matched;
+  int slotIndex;
+  BioModality modality;
+  float score;
+  float secondScore;
+  float margin;
+};
+
+struct RemoteCaptureJob {
+  bool pending;
+  char requestId[48];
+  BioModality modality;
+  int slotIndex;
+};
+
+struct RemoteCaptureResult {
+  bool ready;
+  bool ok;
+  char requestId[48];
+  BioModality modality;
+  uint16_t dim;
+  float quality;
+  char errorMsg[96];
+  float vector[MAX_FACE_VEC_DIM];
 };
 
 struct Reply {
@@ -30,6 +76,7 @@ struct PendingAccessReport {
   bool onlineConfirmed = false;
   bool backendAllowed = false;
   char userId[40] = {0};
+  char eventSource[12] = {0};
   char reason[64] = {0};
   float confidence = 0.0f;
 };
@@ -37,6 +84,7 @@ struct PendingAccessReport {
 struct QueuedAccessEvent {
   char userId[40] = {0};
   char decision[12] = {0};
+  char eventSource[12] = {0};
   char reason[64] = {0};
   char occurredAt[28] = {0};
   float confidence = 0.0f;

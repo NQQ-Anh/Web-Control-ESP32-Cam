@@ -1,4 +1,6 @@
 const devicesService = require('../services/devices.service');
+const biometricsService = require('../services/biometrics.service');
+const streamHub = require('../utils/streamHub');
 const { createHttpError, isPlainObject, parsePagination, assertUuid } = require('../utils/http');
 
 const deviceFields = ['device_code', 'device_name', 'location', 'firmware_version'];
@@ -79,4 +81,117 @@ const listEvents = async (req, res) => {
     return res.json({ success: true, data: result.items, pagination: result.pagination });
 };
 
-module.exports = { list, get, status, create, update, setStatus, setActive, remove, rotateCredential, listCommands, createCommand, listEvents };
+const createStreamToken = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const device = await devicesService.getDevice(deviceId);
+    if (!device.is_active) throw createHttpError(409, 'Thiết bị đã bị vô hiệu hóa');
+    return res.json({ success: true, data: streamHub.createStreamToken(deviceId, req.user.id) });
+};
+
+const stream = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    streamHub.verifyStreamToken(req.query.token, deviceId);
+    if (streamHub.isStreamFull(deviceId)) {
+        throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    streamHub.addViewer(deviceId, res);
+
+    let cleaned = false;
+    const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(maxSessionTimer);
+        streamHub.removeViewer(deviceId, res);
+    };
+
+    const maxSessionTimer = setTimeout(() => {
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) res.end();
+    }, 5 * 60_000);
+    if (typeof maxSessionTimer.unref === 'function') maxSessionTimer.unref();
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+};
+
+const listBiometrics = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    return res.json({ success: true, data: await biometricsService.listDeviceBiometrics(deviceId) });
+};
+
+const captureBiometric = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    if (!isPlainObject(req.body) || !['face', 'palm'].includes(req.body.modality)) {
+        throw createHttpError(400, 'modality chỉ nhận face hoặc palm');
+    }
+    let slotIndex = null;
+    if (req.body.slot_index !== undefined && req.body.slot_index !== null) {
+        slotIndex = Number(req.body.slot_index);
+        if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex > 4) {
+            throw createHttpError(400, 'slot_index phải từ 0 đến 4');
+        }
+    }
+
+    const device = await devicesService.getDevice(deviceId);
+    if (!device.is_active) throw createHttpError(409, 'Thiết bị đã bị vô hiệu hóa');
+    if (device.status !== 'online') throw createHttpError(409, 'Thiết bị đang ngoại tuyến, không thể chụp ảnh trực tiếp');
+
+    const result = await streamHub.requestCapture(deviceId, {
+        modality: req.body.modality,
+        slotIndex,
+        timeoutMs: 18_000
+    });
+    return res.json({ success: true, data: result });
+};
+
+const saveBiometricSlot = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const data = await biometricsService.saveDeviceSlot({
+        deviceId,
+        rawSlotIndex: req.params.slotIndex,
+        body: req.body,
+        actorId: req.user.id
+    });
+    return res.json({ success: true, message: 'Đã lưu thông tin và đồng bộ sinh trắc học xuống thiết bị', data });
+};
+
+const deleteBiometricSlot = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const data = await biometricsService.deleteDeviceSlot({
+        deviceId,
+        rawSlotIndex: req.params.slotIndex,
+        actorId: req.user.id
+    });
+    return res.json({ success: true, message: 'Đã xóa slot sinh trắc học', data });
+};
+
+module.exports = {
+    list,
+    get,
+    status,
+    create,
+    update,
+    setStatus,
+    setActive,
+    remove,
+    rotateCredential,
+    listCommands,
+    createCommand,
+    listEvents,
+    createStreamToken,
+    stream,
+    listBiometrics,
+    captureBiometric,
+    saveBiometricSlot,
+    deleteBiometricSlot
+};

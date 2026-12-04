@@ -5,7 +5,7 @@ const listUsers = (query, pagination) => listResource({
     table: 'access_users', query, pagination,
     searchable: ['full_name', 'employee_code', 'email'],
     filters: { is_active: query.is_active },
-    select: 'id, employee_code, full_name, email, phone, department, avatar_url, is_active, created_at, updated_at'
+    select: 'id, employee_code, full_name, email, phone, department, member_role, avatar_url, is_active, created_at, updated_at'
 });
 
 const createUser = async (payload, actorId) => {

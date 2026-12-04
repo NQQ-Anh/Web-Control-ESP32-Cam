@@ -31,7 +31,7 @@ const listHistory = async (filters, pagination) => {
 
     const includeFaceEvents = filters.event_type !== 'door_command'
         && (!filters.result || ['allowed', 'denied'].includes(filters.result));
-    const includeCommands = filters.event_type !== 'face'
+    const includeCommands = !['face', 'palm', 'biometric'].includes(filters.event_type)
         && !filters.user_id
         && (!filters.result || commandStatuses.has(filters.result));
 
@@ -40,6 +40,7 @@ const listHistory = async (filters, pagination) => {
         eventsRequest = fetchTopRows((withCount) => {
             let request = supabase.from('access_events').select(faceEventSelect, withCount ? { count: 'exact' } : undefined)
                 .order('occurred_at', { ascending: false });
+            if (['face', 'palm'].includes(filters.event_type)) request = request.eq('event_source', filters.event_type);
             if (filters.user_id) request = request.eq('user_id', filters.user_id);
             if (filters.device_id) request = request.eq('device_id', filters.device_id);
             if (filters.result) request = request.eq('decision', filters.result);

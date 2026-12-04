@@ -18,12 +18,13 @@ export const statusLabel = (value) => ({
   failed: 'Thất bại', revoked: 'Đã thu hồi', acknowledged: 'Đã xác nhận', sent: 'Đã gửi',
   expired: 'Hết thời gian', unknown: 'Chưa xác định', locked: 'Đã khóa', unlocked: 'Đã mở khóa',
   active: 'Đang hoạt động', inactive: 'Ngừng hoạt động', admin: 'Quản trị viên',
-  operator: 'Người vận hành', viewer: 'Người xem',
+  operator: 'Người vận hành', viewer: 'Người xem', owner: 'Chủ nhà', member: 'Người nhà',
+  face: 'Khuôn mặt', palm: 'Lòng bàn tay', web: 'Điều khiển Web', serial: 'Serial',
 }[value] || value || '—')
 
 export const statusSeverity = (value) => ({
-  online: 'success', allowed: 'success', completed: 'success', acknowledged: 'success', active: 'success',
-  pending: 'warn', sent: 'info', maintenance: 'warn', operator: 'info', unlocked: 'warn', locked: 'success',
+  online: 'success', allowed: 'success', completed: 'success', acknowledged: 'success', active: 'success', owner: 'info',
+  pending: 'warn', sent: 'info', maintenance: 'warn', operator: 'info', unlocked: 'warn', locked: 'success', member: 'secondary',
   offline: 'danger', denied: 'danger', failed: 'danger', expired: 'danger', revoked: 'secondary', inactive: 'secondary', viewer: 'secondary', unknown: 'secondary',
 }[value] || 'secondary')
 

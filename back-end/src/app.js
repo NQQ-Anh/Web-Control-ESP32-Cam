@@ -43,7 +43,7 @@ app.use(cors({
     maxAge: 600
 }));
 
-app.use(express.json({ limit: '128kb' }));
+app.use(express.json({ limit: '512kb' }));
 app.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
 const apiLimiter = rateLimit({
@@ -51,6 +51,7 @@ const apiLimiter = rateLimit({
     limit: 300,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
+    skip: (req) => req.path === '/device/stream/frame' || /^\/devices\/[^/]+\/stream$/.test(req.path),
     message: { success: false, message: 'Quá nhiều yêu cầu, vui lòng thử lại sau' }
 });
 

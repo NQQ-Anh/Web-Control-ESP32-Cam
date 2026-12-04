@@ -1,6 +1,8 @@
 const { supabase, databaseError, getById } = require('./resource.service');
 const { createHttpError } = require('../utils/http');
-const { getDeviceCommandSeq, waitForPendingCommands, notifyCommandTerminal } = require('../utils/commandBus');
+const { getDeviceCommandSeq, waitForPendingCommands, notifyCommandTerminal, notifyDeviceCommand } = require('../utils/commandBus');
+const { getDeviceSessionMeta } = require('../utils/streamHub');
+const { getDeviceSlotsMetaForSync } = require('./biometrics.service');
 
 const EXPIRE_SWEEP_INTERVAL_MS = 15_000;
 const lastExpireSweepAt = new Map();
@@ -22,7 +24,7 @@ const heartbeat = async (deviceId, body = {}) => {
         values.door_state_updated_at = now;
     }
     const { data, error } = await supabase.from('devices').update(values).eq('id', deviceId)
-        .select('id, status, door_state, door_state_updated_at, last_seen_at').single();
+        .select('id, status, door_state, door_state_updated_at, biometric_enabled, biometric_updated_at, last_seen_at').single();
     if (error) throw databaseError(error, 'Không thể cập nhật heartbeat');
     return data;
 };
@@ -41,6 +43,12 @@ const syncDevice = async (deviceId, sinceVersion) => {
     if (stateError) throw databaseError(stateError, 'Không thể đọc trạng thái đồng bộ');
     const version = Number(state?.permission_version || 0);
 
+    const { data: deviceRow, error: deviceErr } = await supabase.from('devices')
+        .select('biometric_enabled').eq('id', deviceId).maybeSingle();
+    if (deviceErr) throw databaseError(deviceErr, 'Không thể đọc trạng thái sinh trắc học thiết bị');
+
+    const biometricSlots = await getDeviceSlotsMetaForSync(deviceId);
+
     const { data: pendingEnrollments, error: enrollmentError } = await supabase.from('face_enrollments')
         .select('id, user_id, status, created_at, updated_at').eq('device_id', deviceId)
         .in('status', ['pending', 'completed', 'revoked']).order('updated_at', { ascending: true }).limit(5000);
@@ -50,6 +58,8 @@ const syncDevice = async (deviceId, sinceVersion) => {
         success: true,
         device_id: deviceId,
         permission_version: version,
+        biometric_enabled: deviceRow?.biometric_enabled !== false,
+        biometric_slots: biometricSlots,
         server_time: nowIso,
         expires_at: new Date(now.getTime() + MAX_OFFLINE_CACHE_AGE_SECONDS * 1000).toISOString(),
         offline_policy: { allow_access: false, deny_if_cache_older_than_seconds: MAX_OFFLINE_CACHE_AGE_SECONDS },
@@ -131,6 +141,42 @@ const listPendingCommands = async (deviceId, { waitMs = 0, signal } = {}) => {
     return [];
 };
 
+const getDeviceRuntimeMeta = async (deviceId) => {
+    const [{ data: deviceRow }, { data: syncRow }] = await Promise.all([
+        supabase.from('devices').select('biometric_enabled').eq('id', deviceId).maybeSingle(),
+        supabase.from('device_sync_state').select('permission_version').eq('device_id', deviceId).maybeSingle()
+    ]);
+    return {
+        ...getDeviceSessionMeta(deviceId),
+        biometric_enabled: deviceRow?.biometric_enabled !== false,
+        permission_version: Number(syncRow?.permission_version || 0)
+    };
+};
+
+const pollDeviceChannel = async (deviceId, { waitMs = 0, signal } = {}) => {
+    const seqBefore = getDeviceCommandSeq(deviceId);
+    let commands = await listPendingCommands(deviceId, { waitMs: 0, signal });
+    let meta = await getDeviceRuntimeMeta(deviceId);
+
+    if (commands.length > 0 || meta.capture_request !== null) {
+        return { commands, meta };
+    }
+
+    const cappedWait = Math.min(25_000, Math.max(0, Number(waitMs) || 0));
+    if (cappedWait > 0 && !signal?.aborted) {
+        let woken = getDeviceCommandSeq(deviceId) !== seqBefore;
+        if (!woken) {
+            woken = await waitForPendingCommands(deviceId, cappedWait, signal);
+        }
+        if (woken && !signal?.aborted) {
+            commands = await listPendingCommands(deviceId, { waitMs: 0, signal });
+            meta = await getDeviceRuntimeMeta(deviceId);
+        }
+    }
+
+    return { commands, meta };
+};
+
 const acknowledgeCommand = async (deviceId, commandId, body) => {
     const { data, error } = await supabase.rpc('acknowledge_device_command', {
         p_command_id: commandId,
@@ -142,13 +188,26 @@ const acknowledgeCommand = async (deviceId, commandId, body) => {
     if (error) throw databaseError(error, 'Không thể xác nhận kết quả lệnh');
     if (data?.status === 'expired') throw createHttpError(409, 'Lệnh đã hết hạn');
 
-    const reportedDoorState = body.response?.door_state;
-    if (data?.status === 'acknowledged' && ['locked', 'unlocked', 'unknown'].includes(reportedDoorState)) {
+    if (data?.status === 'acknowledged') {
         const now = new Date().toISOString();
-        const { error: doorErr } = await supabase.from('devices')
-            .update({ door_state: reportedDoorState, door_state_updated_at: now, last_seen_at: now, updated_at: now })
-            .eq('id', deviceId);
-        if (doorErr) throw databaseError(doorErr, 'Không thể cập nhật trạng thái cửa sau ACK');
+        const updates = { last_seen_at: now, updated_at: now };
+        const reportedDoorState = body.response?.door_state;
+        if (['locked', 'unlocked', 'unknown'].includes(reportedDoorState)) {
+            updates.door_state = reportedDoorState;
+            updates.door_state_updated_at = now;
+        }
+        if (data.command === 'lock') {
+            updates.biometric_enabled = false;
+            updates.biometric_updated_at = now;
+        } else if (data.command === 'unlock') {
+            updates.biometric_enabled = true;
+            updates.biometric_updated_at = now;
+        }
+        const { error: doorErr } = await supabase.from('devices').update(updates).eq('id', deviceId);
+        if (doorErr) throw databaseError(doorErr, 'Không thể cập nhật trạng thái thiết bị sau ACK');
+        if (data.command === 'lock' || data.command === 'unlock') {
+            notifyDeviceCommand(deviceId);
+        }
     }
 
     notifyCommandTerminal(commandId);
@@ -156,13 +215,15 @@ const acknowledgeCommand = async (deviceId, commandId, body) => {
 };
 
 const recordAccessEvent = async (deviceId, idempotencyKey, body) => {
-    const device = await getById('devices', deviceId, 'id, is_active, status');
+    const device = await getById('devices', deviceId, 'id, is_active, status, biometric_enabled');
     const reportedUserId = body.user_id || null;
     let userId = reportedUserId;
     let finalDecision = 'denied';
     let reason;
 
-    if (reportedUserId) {
+    if (device.biometric_enabled === false && body.decision === 'allowed') {
+        reason = 'biometric_disabled';
+    } else if (reportedUserId) {
         const { data: user, error: userError } = await supabase.from('access_users')
             .select('id, is_active').eq('id', reportedUserId).maybeSingle();
         if (userError) throw databaseError(userError, 'Không thể xác minh người dùng');
@@ -210,7 +271,7 @@ const recordAccessEvent = async (deviceId, idempotencyKey, body) => {
         device_id: deviceId,
         decision: finalDecision,
         confidence: body.confidence ?? null,
-        event_source: 'face',
+        event_source: ['face', 'palm'].includes(body.event_source) ? body.event_source : 'face',
         reason: reason ? String(reason).slice(0, 255) : null,
         idempotency_key: idempotencyKey,
         occurred_at: occurredAt.toISOString()
@@ -236,4 +297,4 @@ const recordEnrollmentResult = async (deviceId, enrollmentId, status) => {
     return data;
 };
 
-module.exports = { heartbeat, bumpPermissionVersion, syncDevice, listPendingCommands, acknowledgeCommand, recordAccessEvent, recordEnrollmentResult };
+module.exports = { heartbeat, bumpPermissionVersion, syncDevice, listPendingCommands, pollDeviceChannel, acknowledgeCommand, recordAccessEvent, recordEnrollmentResult };
