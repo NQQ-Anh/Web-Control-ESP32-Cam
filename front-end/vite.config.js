@@ -22,6 +22,7 @@ export default defineConfig({
       '/api': {
         target: process.env.VITE_DEV_API_TARGET || 'http://localhost:5000',
         changeOrigin: true,
+        ws: true,
       },
     },
   },

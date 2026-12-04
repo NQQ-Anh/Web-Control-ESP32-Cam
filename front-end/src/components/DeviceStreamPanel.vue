@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import api, { apiMessage } from '../api/client'
-import { Eye, RefreshCw, ScanFace, Video, VideoOff } from '@lucide/vue'
+import { Eye, FlipHorizontal2, RefreshCw, ScanFace, Video, VideoOff } from '@lucide/vue'
 
 const props = defineProps({
   deviceId: { type: String, required: true },
@@ -18,14 +18,22 @@ const streamFps = ref(0)
 const error = ref('')
 const imgSrc = ref('')
 const localOverlay = ref(props.overlayMode)
+const mirrored = ref(true)
+const canvasEl = ref(null)
+const useCanvas = ref(false)
+const transportLabel = ref('')
 
 let refreshTokenTimer = null
 let streamToken = ''
 let activeSessionId = 0
 let abortController = null
+let wsSocket = null
+let wsFallbackTimer = null
+let pendingBlob = null
+let drawingFrame = false
 let eventSource = null
 let sseFallbackTimer = null
-let transportMode = 'sse'
+let transportMode = 'ws'
 let currentObjectUrl = ''
 let fpsFrameCount = 0
 let fpsWindowStart = 0
@@ -55,6 +63,27 @@ const recordFrameMetric = () => {
   }
 }
 
+const clearWsHandles = () => {
+  if (wsFallbackTimer) {
+    window.clearTimeout(wsFallbackTimer)
+    wsFallbackTimer = null
+  }
+  if (wsSocket) {
+    wsSocket.onopen = null
+    wsSocket.onmessage = null
+    wsSocket.onerror = null
+    wsSocket.onclose = null
+    try {
+      if (wsSocket.readyState === 0 || wsSocket.readyState === 1) {
+        wsSocket.close(1000)
+      }
+    } catch {
+      // Ignore WebSocket close error.
+    }
+    wsSocket = null
+  }
+}
+
 const clearSseHandles = () => {
   if (sseFallbackTimer) {
     window.clearTimeout(sseFallbackTimer)
@@ -67,6 +96,47 @@ const clearSseHandles = () => {
 }
 
 const apiBaseUrl = () => (api.defaults.baseURL || '/api').replace(/\/$/, '')
+
+const buildWsUrl = (token) => {
+  const base = apiBaseUrl()
+  const wsBase = /^https?:\/\//i.test(base)
+    ? base.replace(/^http/i, 'ws')
+    : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${base}`
+  return `${wsBase}/devices/${props.deviceId}/stream/ws?token=${encodeURIComponent(token)}`
+}
+
+const flushLatestBlob = async (sessionId) => {
+  if (drawingFrame || !pendingBlob || !streaming.value || activeSessionId !== sessionId) return
+  drawingFrame = true
+  try {
+    while (pendingBlob && streaming.value && activeSessionId === sessionId) {
+      const blob = pendingBlob
+      pendingBlob = null
+      const bitmap = await window.createImageBitmap(blob)
+      try {
+        const canvas = canvasEl.value
+        if (canvas && streaming.value && activeSessionId === sessionId) {
+          if (canvas.width !== bitmap.width) canvas.width = bitmap.width
+          if (canvas.height !== bitmap.height) canvas.height = bitmap.height
+          const ctx = canvas.getContext('2d')
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0)
+            firstFrameLoaded.value = true
+            connecting.value = false
+            error.value = ''
+            recordFrameMetric()
+          }
+        }
+      } finally {
+        bitmap.close()
+      }
+    }
+  } catch {
+    useCanvas.value = false
+  } finally {
+    drawingFrame = false
+  }
+}
 
 const fetchStreamToken = async () => {
   const { data } = await api.post(`/devices/${props.deviceId}/stream-token`)
@@ -81,7 +151,9 @@ const fetchStreamToken = async () => {
     if (!streaming.value || activeSessionId !== sessionAtIssue) return
     try {
       await fetchStreamToken()
-      if (streaming.value && activeSessionId === sessionAtIssue && transportMode === 'sse') {
+      if (streaming.value && activeSessionId === sessionAtIssue && transportMode === 'ws') {
+        openWsStream(sessionAtIssue)
+      } else if (streaming.value && activeSessionId === sessionAtIssue && transportMode === 'sse') {
         openSseStream(sessionAtIssue)
       }
     } catch {
@@ -98,6 +170,7 @@ const stopStream = () => {
     window.clearTimeout(refreshTokenTimer)
     refreshTokenTimer = null
   }
+  clearWsHandles()
   clearSseHandles()
   if (abortController) {
     abortController.abort()
@@ -107,7 +180,11 @@ const stopStream = () => {
   const tokenToRelease = streamToken
   const devId = props.deviceId
   streamToken = ''
-  transportMode = 'sse'
+  transportMode = 'ws'
+  transportLabel.value = ''
+  pendingBlob = null
+  drawingFrame = false
+  useCanvas.value = false
   streaming.value = false
   connecting.value = false
   firstFrameLoaded.value = false
@@ -125,10 +202,97 @@ const stopStream = () => {
   }
 }
 
+const switchToSseFallback = (sessionId) => {
+  if (!streaming.value || activeSessionId !== sessionId || transportMode === 'sse') return
+  clearWsHandles()
+  pendingBlob = null
+  useCanvas.value = false
+  openSseStream(sessionId)
+}
+
+const openWsStream = (sessionId) => {
+  if (!streaming.value || activeSessionId !== sessionId) return
+  if (typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
+    switchToSseFallback(sessionId)
+    return
+  }
+
+  const prevWs = wsSocket
+  if (wsFallbackTimer) {
+    window.clearTimeout(wsFallbackTimer)
+    wsFallbackTimer = null
+  }
+
+  transportMode = 'ws'
+  const ws = new window.WebSocket(buildWsUrl(streamToken))
+  ws.binaryType = 'blob'
+  wsSocket = ws
+
+  ws.onopen = () => {
+    if (prevWs && prevWs !== ws) {
+      prevWs.onopen = null
+      prevWs.onmessage = null
+      prevWs.onerror = null
+      prevWs.onclose = null
+      try { prevWs.close(1000) } catch { /* ignore */ }
+    }
+    transportLabel.value = 'WS'
+  }
+
+  if (!firstFrameLoaded.value) {
+    wsFallbackTimer = window.setTimeout(() => {
+      if (streaming.value && activeSessionId === sessionId && wsSocket === ws && !firstFrameLoaded.value) {
+        switchToSseFallback(sessionId)
+      }
+    }, 5000)
+  }
+
+  ws.onmessage = (event) => {
+    if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
+    if (wsFallbackTimer) {
+      window.clearTimeout(wsFallbackTimer)
+      wsFallbackTimer = null
+    }
+    if (event.data instanceof Blob && event.data.size > 0) {
+      transportLabel.value = 'WS'
+      if (typeof window.createImageBitmap === 'function') {
+        useCanvas.value = true
+        pendingBlob = event.data
+        flushLatestBlob(sessionId)
+      } else {
+        useCanvas.value = false
+        const nextUrl = URL.createObjectURL(event.data)
+        const prevUrl = currentObjectUrl
+        currentObjectUrl = nextUrl
+        imgSrc.value = nextUrl
+        firstFrameLoaded.value = true
+        connecting.value = false
+        error.value = ''
+        recordFrameMetric()
+        if (prevUrl) window.setTimeout(() => URL.revokeObjectURL(prevUrl), 80)
+      }
+    }
+  }
+
+  ws.onerror = () => {
+    if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
+    switchToSseFallback(sessionId)
+  }
+
+  ws.onclose = () => {
+    if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
+    switchToSseFallback(sessionId)
+  }
+}
+
 const switchToPollFallback = (sessionId) => {
   if (!streaming.value || activeSessionId !== sessionId || transportMode === 'poll') return
+  clearWsHandles()
   clearSseHandles()
+  pendingBlob = null
+  useCanvas.value = false
   transportMode = 'poll'
+  transportLabel.value = 'HTTP'
   pumpFrames(sessionId)
 }
 
@@ -141,6 +305,7 @@ const openSseStream = (sessionId) => {
   }
 
   transportMode = 'sse'
+  transportLabel.value = 'SSE'
   let sseErrorCount = 0
   const sseUrl = `${apiBaseUrl()}/devices/${props.deviceId}/stream/events?token=${encodeURIComponent(streamToken)}`
   const es = new window.EventSource(sseUrl)
@@ -164,6 +329,7 @@ const openSseStream = (sessionId) => {
     if (event?.data) {
       revokeCurrentObjectUrl()
       imgSrc.value = `data:image/jpeg;base64,${event.data}`
+      transportLabel.value = 'SSE'
       firstFrameLoaded.value = true
       connecting.value = false
       error.value = ''
@@ -271,7 +437,7 @@ const startStream = async () => {
     if (activeSessionId !== sessionId) return
     streaming.value = true
     connecting.value = false
-    openSseStream(sessionId)
+    openWsStream(sessionId)
   } catch (requestError) {
     error.value = apiMessage(requestError, 'Không thể khởi tạo xem trực tiếp')
     stopStream()
@@ -316,9 +482,19 @@ onBeforeUnmount(stopStream)
           class="stream-dot"
           :class="streaming ? 'is-live' : ''"
         />
-        <span>{{ streaming ? (streamFps > 0 ? `Đang phát trực tiếp · ${streamFps} FPS` : 'Đang kết nối luồng trực tiếp...') : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
+        <span>{{ streaming ? (streamFps > 0 ? `Đang phát trực tiếp · ${streamFps} FPS${transportLabel ? ` (${transportLabel})` : ''}` : 'Đang kết nối luồng trực tiếp...') : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
       </div>
       <div class="stream-controls">
+        <button
+          type="button"
+          class="overlay-pill mirror-pill"
+          :class="{ active: mirrored }"
+          title="Lật gương ngang"
+          @click="mirrored = !mirrored"
+        >
+          <FlipHorizontal2 :size="13" />
+          <span>Lật gương</span>
+        </button>
         <div
           v-if="overlayMode === 'none'"
           class="overlay-toggle"
@@ -376,12 +552,21 @@ onBeforeUnmount(stopStream)
     </div>
 
     <div class="stream-viewport">
+      <canvas
+        v-show="streaming && firstFrameLoaded && useCanvas"
+        ref="canvasEl"
+        width="320"
+        height="240"
+        class="stream-img"
+        :class="{ 'is-mirrored': mirrored }"
+      />
       <img
-        v-if="streaming && imgSrc"
+        v-if="streaming && imgSrc && !useCanvas"
         v-show="firstFrameLoaded"
         :src="imgSrc"
         alt="Luồng trực tiếp ESP32-CAM"
         class="stream-img"
+        :class="{ 'is-mirrored': mirrored }"
         @load="handleImageLoad"
         @error="handleImageError"
       >

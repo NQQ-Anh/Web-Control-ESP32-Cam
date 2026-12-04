@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { Duplex } = require('node:stream');
 const streamHub = require('../src/utils/streamHub');
+const { handleDeviceWsMessage } = require('../src/utils/streamWs');
 const { createHttpError } = require('../src/utils/http');
 const { errorHandler } = require('../src/middlewares/error.middleware');
 
@@ -254,4 +255,116 @@ test('errorHandler preserves 504 and 422 messages while masking generic 500 erro
     } finally {
         console.error = origConsoleError;
     }
+});
+
+test('streamHub WS viewers receive binary JPEG frames, skip backlogged sockets, enforce cap, and push capture/stop controls to device publisher', async () => {
+    streamHub.resetStreamHub();
+    const deviceId = 'dev-ws-1';
+    const sentToPublisher = [];
+    const mockPublisher = {
+        readyState: 1,
+        send(payload) {
+            sentToPublisher.push(payload);
+        },
+        close() {
+            this.readyState = 3;
+        }
+    };
+    streamHub.setDevicePublisher(deviceId, mockPublisher);
+
+    const makeMockWsViewer = (bufferedAmount = 0) => ({
+        readyState: 1,
+        bufferedAmount,
+        frames: [],
+        send(buf, opts) {
+            this.frames.push({ buf: Buffer.from(buf), opts });
+        },
+        close() {
+            this.readyState = 3;
+        }
+    });
+
+    const v1 = makeMockWsViewer(0);
+    const v1Reconnect = makeMockWsViewer(0);
+    const v2Slow = makeMockWsViewer(256 * 1024);
+    const v3 = makeMockWsViewer(0);
+
+    assert.equal(streamHub.addWsViewer(deviceId, v1, 'vw-1'), 1);
+    assert.equal(streamHub.addWsViewer(deviceId, v1Reconnect, 'vw-1'), 1);
+    assert.equal(v1.readyState, 3);
+    assert.equal(streamHub.addWsViewer(deviceId, v2Slow, 'vw-2'), 2);
+    assert.equal(streamHub.isStreamFull(deviceId, 'vw-3'), true);
+    assert.throws(() => streamHub.addWsViewer(deviceId, v3, 'vw-3'), { statusCode: 429 });
+
+    const jpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]);
+    assert.deepEqual(streamHub.publishFrame(deviceId, jpeg), { stream_active: true, viewer_count: 2 });
+    assert.equal(v1Reconnect.frames.length, 1);
+    assert.equal(v1Reconnect.frames[0].opts.binary, true);
+    assert.equal(v2Slow.frames.length, 0);
+
+    // requestCapture pushes ctrl message to connected device publisher
+    const capPromise = streamHub.requestCapture(deviceId, { modality: 'face', slotIndex: 0, timeoutMs: 2500 });
+    const ctrlMsg = JSON.parse(sentToPublisher.at(-1));
+    assert.equal(ctrlMsg.type, 'ctrl');
+    assert.equal(ctrlMsg.capture_request.modality, 'face');
+    const reqId = ctrlMsg.capture_request.request_id;
+
+    // Simulate ESP32 returning capture_result over WS text frame
+    const mockWsReply = [];
+    const capHandled = handleDeviceWsMessage(
+        deviceId,
+        { readyState: 1, send(txt) { mockWsReply.push(JSON.parse(txt)); } },
+        JSON.stringify({
+            type: 'capture_result',
+            request_id: reqId,
+            ok: true,
+            modality: 'face',
+            dim: 16,
+            quality: 0.88,
+            vector: Array.from({ length: 16 }, (_, i) => (i === 0 ? 1 : 0))
+        }),
+        false,
+        { streamHub }
+    );
+    assert.deepEqual(capHandled, { handled: 'capture_result', matched: true });
+    assert.equal(mockWsReply[0].type, 'capture_ack');
+    assert.equal(mockWsReply[0].matched, true);
+    const resolved = await capPromise;
+    assert.equal(resolved.modality, 'face');
+    assert.equal(resolved.dim, 16);
+
+    // Simulate ESP32 binary JPEG frame handled by handleDeviceWsMessage
+    let beatCount = 0;
+    const ackReplies = [];
+    const frameHandled = handleDeviceWsMessage(
+        deviceId,
+        { readyState: 1, send(txt) { ackReplies.push(JSON.parse(txt)); } },
+        jpeg,
+        true,
+        {
+            streamHub,
+            deviceApiService: { heartbeat: async () => { beatCount += 1; } },
+            getDeviceCommandSeq: () => 42
+        }
+    );
+    assert.equal(frameHandled.handled, 'frame');
+    assert.equal(beatCount, 1);
+    assert.deepEqual(ackReplies[0], {
+        type: 'ack',
+        seq: frameHandled.seq,
+        stream_active: true,
+        cmd_seq: 42
+    });
+
+    // Stopping all viewers pushes stream_active: false to publisher
+    streamHub.releaseViewerLease(deviceId, 'vw-1');
+    assert.equal(v1Reconnect.readyState, 3);
+    streamHub.removeWsViewer(deviceId, v2Slow, 'vw-2');
+    assert.equal(streamHub.isStreamActive(deviceId), false);
+    const stopCtrl = JSON.parse(sentToPublisher.at(-1));
+    assert.equal(stopCtrl.type, 'ctrl');
+    assert.equal(stopCtrl.stream_active, false);
+
+    streamHub.clearDevicePublisher(deviceId, mockPublisher);
+    streamHub.resetStreamHub();
 });

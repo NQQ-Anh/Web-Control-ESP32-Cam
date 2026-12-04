@@ -4,7 +4,7 @@
 // =============================================================================
 // 1. CAU HINH WI-FI & BACKEND (GIU NGUYEN TU Firmware.ino)
 // =============================================================================
-static const char WIFI_SSID[] = "Canopy Studyspace T1_5G";
+static const char WIFI_SSID[] = "Canopy Studyspace T1";
 static const char WIFI_PASSWORD[] = "maidennhe";
 
 // Co /api o cuoi, vi du: https://api.example.com/api

@@ -18,6 +18,7 @@
 #include "app_types.h"
 #include "biometric_store.h"
 #include "biometric_engine.h"
+#include "ws_stream.h"
 
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -115,6 +116,13 @@ static uint32_t s_lastTlsOkMs = 0;
 static uint32_t lastStreamCmdSeq = 0;
 static bool hasStreamCmdSeq = false;
 static bool streamNeedsCommandPoll = false;
+static WsStreamClient wsStream;
+static uint32_t wsInFlight = 0;
+static constexpr uint32_t MAX_WS_IN_FLIGHT = 3;
+static constexpr uint32_t WS_MIN_FRAME_INTERVAL_MS = 55;
+static uint32_t wsLastSendMs = 0;
+static uint32_t wsLastAckMs = 0;
+static uint32_t wsRetryAfterMs = 0;
 static RemoteCaptureJob captureJob{};
 static RemoteCaptureResult captureResult{};
 static char lastHandledCaptureId[48] = {0};
@@ -1282,6 +1290,119 @@ static void uploadStreamFrameIfDue() {
   }
 }
 
+static bool parseApiUrlForWs(String &outHost, uint16_t &outPort, String &outWsPath) {
+  String base(API_BASE_URL);
+  base.trim();
+  if (base.startsWith("https://")) {
+    base.remove(0, 8);
+    outPort = 443;
+  } else if (base.startsWith("http://")) {
+    base.remove(0, 7);
+    outPort = 80;
+  } else {
+    return false;
+  }
+  int slashIdx = base.indexOf('/');
+  String hostPort = (slashIdx >= 0) ? base.substring(0, slashIdx) : base;
+  String basePath = (slashIdx >= 0) ? base.substring(slashIdx) : String("");
+  while (basePath.endsWith("/")) basePath.remove(basePath.length() - 1);
+
+  int colonIdx = hostPort.indexOf(':');
+  if (colonIdx > 0) {
+    outHost = hostPort.substring(0, colonIdx);
+    long p = hostPort.substring(colonIdx + 1).toInt();
+    if (p > 0 && p <= 65535) outPort = (uint16_t)p;
+  } else {
+    outHost = hostPort;
+  }
+  outWsPath = basePath + "/device/stream/ws";
+  return outHost.length() > 0;
+}
+
+static void handleWsServerMessage(const String &msg) {
+  StaticJsonDocument<512> doc;
+  if (deserializeJson(doc, msg)) return;
+  const char *type = doc["type"] | "";
+
+  if (strcmp(type, "ack") == 0) {
+    if (wsInFlight > 0) wsInFlight--;
+    wsLastAckMs = millis();
+  }
+
+  if (strcmp(type, "ack") == 0 || strcmp(type, "ctrl") == 0) {
+    bool active = doc["stream_active"] | true;
+    if (doc["cmd_seq"].is<unsigned long>()) {
+      uint32_t srvSeq = (uint32_t)doc["cmd_seq"].as<unsigned long>();
+      if (hasStreamCmdSeq && srvSeq != lastStreamCmdSeq) {
+        streamNeedsCommandPoll = true;
+      }
+      lastStreamCmdSeq = srvSeq;
+      hasStreamCmdSeq = true;
+    }
+    lockMutex();
+    if (!active) remoteStreamActive = false;
+    if (doc["capture_request"].is<JsonObject>()) {
+      enqueueCaptureRequestFromJsonLocked(doc["capture_request"].as<JsonObject>());
+    }
+    unlockMutex();
+  }
+}
+
+static bool sendCaptureResultViaWs() {
+  if (!wsStream.isConnected()) return false;
+  RemoteCaptureResult *res = (RemoteCaptureResult *)ps_malloc(sizeof(RemoteCaptureResult));
+  if (!res) res = (RemoteCaptureResult *)malloc(sizeof(RemoteCaptureResult));
+  if (!res) return false;
+
+  lockMutex();
+  if (!captureResult.ready) {
+    unlockMutex();
+    free(res);
+    return true;
+  }
+  memcpy(res, &captureResult, sizeof(RemoteCaptureResult));
+  captureResult.ready = false;
+  unlockMutex();
+
+  String reqId(res->requestId);
+  bool resOk = res->ok;
+  String json;
+  {
+    DynamicJsonDocument doc(4096);
+    doc["type"] = "capture_result";
+    doc["request_id"] = reqId;
+    doc["ok"] = res->ok;
+    doc["modality"] = (res->modality == BIO_PALM) ? "palm" : "face";
+    if (res->ok) {
+      doc["dim"] = res->dim;
+      doc["quality"] = res->quality;
+      doc["vector_b64"] = bioEncodeFloat32Base64(res->vector, res->dim);
+    } else {
+      doc["error_message"] = res->errorMsg[0] ? res->errorMsg : "Khong thu duoc mau hop le";
+    }
+    serializeJson(doc, json);
+  }
+
+  uint32_t t0 = millis();
+  bool sent = wsStream.sendText(json.c_str(), json.length());
+  if (!sent) {
+    // Khoi phuc lai captureResult de REST fallback gui tiep khong mat mau
+    lockMutex();
+    if (!captureResult.ready) {
+      memcpy(&captureResult, res, sizeof(RemoteCaptureResult));
+      captureResult.ready = true;
+    }
+    unlockMutex();
+    free(res);
+    return false;
+  }
+
+  free(res);
+  Serial.printf("[CAPTURE] Da gui ket qua %s (ok=%s) qua WS (%lums)\n",
+                reqId.c_str(), resOk ? "true" : "false", (unsigned long)(millis() - t0));
+  return true;
+}
+
 // Task mang chay doc lap tren Core 0
 static void networkTask(void *param) {
   (void)param;
@@ -1318,6 +1439,8 @@ static void networkTask(void *param) {
       }
       unlockMutex();
 
+      wsStream.close();
+      wsInFlight = 0;
       resetTlsClient();
       accessToken = "";
       clockReady = false;
@@ -1360,6 +1483,8 @@ static void networkTask(void *param) {
           pendingReport.backendAllowed = false;
         }
         unlockMutex();
+        wsStream.close();
+        wsInFlight = 0;
         resetTlsClient();
         if (hasPending && reportDoneSem) xSemaphoreGive(reportDoneSem);
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -1368,6 +1493,8 @@ static void networkTask(void *param) {
     }
 
     if (!ensureToken()) {
+      wsStream.close();
+      wsInFlight = 0;
       lockMutex();
       onlineReady = false;
       sharedTokenReady = false;
@@ -1392,6 +1519,8 @@ static void networkTask(void *param) {
     forceSyncNow = false;
     bool hasPending = pendingReport.pending;
     bool hasCaptureRes = captureResult.ready;
+    bool streamWantedNow = remoteStreamActive;
+    bool dirtyDoorNow = doorStateDirty;
     char reqUserId[40] = {0};
     char reqSource[12] = {0};
     float reqConf = 0.0f;
@@ -1402,6 +1531,122 @@ static void networkTask(void *param) {
     }
     bool captureBusy = hasCaptureRes || captureJob.pending;
     unlockMutex();
+
+    if (!streamWantedNow && wsStream.isConnected()) {
+      wsStream.close();
+      wsInFlight = 0;
+      resetTlsClient();
+    }
+
+    if (streamWantedNow) {
+      bool needRestYield = hasPending || dirtyDoorNow || streamNeedsCommandPoll ||
+                           needInitialOrForcedSync || ((int32_t)(millis() - tokenUntil) >= 0) ||
+                           (accessEventQueue && uxQueueMessagesWaiting(accessEventQueue) > 0);
+      if (needRestYield && wsStream.isConnected()) {
+        wsStream.close();
+        wsInFlight = 0;
+        resetTlsClient();
+      } else if (!needRestYield) {
+        if (!wsStream.isConnected() && !captureBusy && (int32_t)(millis() - wsRetryAfterMs) >= 0) {
+          String wsHost, wsPath;
+          uint16_t wsPort = 443;
+          WiFiClientSecure *tls = ensureTlsClient(5);
+          if (tls && parseApiUrlForWs(wsHost, wsPort, wsPath) &&
+              wsStream.connect(*tls, wsHost.c_str(), wsPort, wsPath.c_str(), DEVICE_ID, accessToken.c_str())) {
+            wsInFlight = 0;
+            wsLastSendMs = 0;
+            wsLastAckMs = millis();
+            Serial.println("[STREAM-WS] Da ket noi WebSocket nhi phan thanh cong!");
+          } else {
+            resetTlsClient();
+            wsRetryAfterMs = millis() + 10000UL;
+          }
+        }
+
+        if (wsStream.isConnected()) {
+          String incoming;
+          for (int i = 0; i < 6; i++) {
+            WsPollResult pr = wsStream.pollIncoming(incoming);
+            if (pr == WS_POLL_TEXT) {
+              handleWsServerMessage(incoming);
+            } else if (pr == WS_POLL_CLOSED || pr == WS_POLL_ERROR) {
+              Serial.printf("[STREAM-WS] Mat ket noi (%d) -> ket noi lai\n", (int)pr);
+              wsStream.close();
+              wsInFlight = 0;
+              resetTlsClient();
+              break;
+            } else {
+              break;
+            }
+          }
+        }
+
+        if (wsStream.isConnected()) {
+          lockMutex();
+          bool resReady = captureResult.ready;
+          bool jobPending = captureJob.pending;
+          bool activeNow = remoteStreamActive;
+          unlockMutex();
+
+          if (!activeNow) {
+            wsStream.close();
+            wsInFlight = 0;
+            resetTlsClient();
+          } else {
+            if (resReady) {
+              if (!sendCaptureResultViaWs()) {
+                wsStream.close();
+                wsInFlight = 0;
+                resetTlsClient();
+              } else {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+              }
+            }
+
+            if (wsStream.isConnected() && !jobPending && !resReady &&
+                wsInFlight < MAX_WS_IN_FLIGHT &&
+                (uint32_t)(millis() - wsLastSendMs) >= WS_MIN_FRAME_INTERVAL_MS &&
+                streamJpegBuf && streamUploadBuf) {
+              size_t copyLen = 0;
+              if (streamMutex && xSemaphoreTake(streamMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                if (streamJpegLen > 0 && streamJpegLen <= MAX_STREAM_JPEG_BYTES) {
+                  memcpy(streamUploadBuf, streamJpegBuf, streamJpegLen);
+                  copyLen = streamJpegLen;
+                  streamJpegLen = 0;
+                }
+                xSemaphoreGive(streamMutex);
+              }
+              if (copyLen > 0) {
+                wsLastSendMs = millis();
+                if (wsStream.sendBinary(streamUploadBuf, copyLen)) {
+                  wsInFlight++;
+                } else {
+                  Serial.println("[STREAM-WS] Gui frame that bai -> dong WS");
+                  wsStream.close();
+                  wsInFlight = 0;
+                  resetTlsClient();
+                }
+              }
+            }
+
+            if (wsStream.isConnected()) {
+              if (wsInFlight > 0 && (uint32_t)(millis() - wsLastAckMs) > 6000) {
+                Serial.println("[STREAM-WS] Mat phan hoi ACK -> ket noi lai");
+                wsStream.close();
+                wsInFlight = 0;
+                resetTlsClient();
+              } else {
+                // Server tu cap nhat last_seen_at dinh ky khi nhan frame WS
+                lastHeartbeat = millis();
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+              }
+            }
+          }
+        }
+      }
+    }
 
     // Uu tien 0: Gui ket qua chup anh sinh trac cho Web ngay lap tuc
     if (hasCaptureRes) {
@@ -2388,7 +2633,7 @@ void loop() {
         bool dueScan = (hasFaceDb || hasPalmDb) && ((uint32_t)(millis() - lastStreamBioCheckMs) >= 3000);
         if (!dueScan) {
           chupKhungStreamChiJpeg();
-          delay(25);
+          delay(5);
           break;
         }
         lastStreamBioCheckMs = millis();

@@ -30,8 +30,10 @@ Các endpoint sau yêu cầu `Authorization: Bearer <Supabase access token>`, tr
 | GET | `/devices/:id/status` | Đã đăng nhập | Trạng thái kết nối, cửa được báo gần nhất và heartbeat |
 | GET/POST/PUT/PATCH status/active/DELETE | `/devices` và `/devices/:id` | Đọc: mọi role; ghi: admin/operator | DELETE vô hiệu hóa; `/active` cho kích hoạt lại |
 | POST | `/devices/:id/stream-token` | Đã đăng nhập | Cấp JWT ngắn hạn (5 phút) để xem stream từ ESP32-CAM |
-| GET | `/devices/:id/stream/events?token=...` | Stream token | SSE push (`event: frame`, JPEG base64) từ ESP32-CAM, độ trễ thấp không qua proxy buffer |
-| GET | `/devices/:id/stream/frame?token=...` | Stream token | Long-poll lấy từng khung JPEG (`200 image/jpeg` + `X-Frame-Seq`, hoặc `204` khi hết 8s) — fallback nếu SSE bị chặn |
+| GET | `/devices/:id/stream/ws?token=...` | Stream token | WebSocket nhị phân đẩy JPEG trực tiếp (~10–15 FPS), không mã hóa base64 |
+| GET | `/devices/:id/stream/events?token=...` | Stream token | SSE push (`event: frame`, JPEG base64) từ ESP32-CAM — fallback cấp 1 nếu WS bị chặn |
+| GET | `/devices/:id/stream/frame?token=...` | Stream token | Long-poll lấy từng khung JPEG (`200 image/jpeg` + `X-Frame-Seq`, hoặc `204` khi hết 8s) — fallback cấp 2 |
+| WS | `/device/stream/ws` | Device JWT + `X-Device-Id` | Kênh WebSocket hai chiều từ ESP32-CAM: đẩy frame JPEG nhị phân, nhận `ctrl`/`capture_request` tức thì |
 | POST | `/devices/:id/stream/stop?token=...` | Stream token | Giải phóng viewer lease ngay khi tắt stream trên trình duyệt |
 | GET | `/devices/:id/stream?token=...` | Stream token | MJPEG stream (`multipart/x-mixed-replace`) từ ESP32-CAM (tối đa 2 viewer/thiết bị) |
 | GET | `/devices/:id/biometrics` | Đã đăng nhập | Danh sách 5 slot sinh trắc học (Slot 0 Chủ nhà, Slot 1..4 Người nhà) |
