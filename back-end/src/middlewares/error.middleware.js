@@ -21,7 +21,7 @@ const errorHandler = (error, req, res, _next) => {
 
     return res.status(statusCode).json({
         success: false,
-        message: statusCode >= 500 ? 'Đã xảy ra lỗi máy chủ' : error.message,
+        message: statusCode >= 500 && statusCode !== 503 && statusCode !== 504 ? 'Đã xảy ra lỗi máy chủ' : error.message,
         request_id: requestId
     });
 };

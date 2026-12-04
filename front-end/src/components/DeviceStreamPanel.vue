@@ -14,6 +14,7 @@ const props = defineProps({
 const streaming = ref(false)
 const connecting = ref(false)
 const firstFrameLoaded = ref(false)
+const streamFps = ref(0)
 const error = ref('')
 const imgSrc = ref('')
 const localOverlay = ref(props.overlayMode)
@@ -23,6 +24,8 @@ let streamToken = ''
 let activeSessionId = 0
 let abortController = null
 let currentObjectUrl = ''
+let fpsFrameCount = 0
+let fpsWindowStart = 0
 
 watch(() => props.overlayMode, (next) => {
   localOverlay.value = next
@@ -77,6 +80,9 @@ const stopStream = () => {
   streaming.value = false
   connecting.value = false
   firstFrameLoaded.value = false
+  streamFps.value = 0
+  fpsFrameCount = 0
+  fpsWindowStart = 0
   imgSrc.value = ''
   revokeCurrentObjectUrl()
 
@@ -142,6 +148,15 @@ const pumpFrames = async (sessionId) => {
         currentObjectUrl = nextUrl
         imgSrc.value = nextUrl
         firstFrameLoaded.value = true
+        const now = performance.now()
+        if (!fpsWindowStart) fpsWindowStart = now
+        fpsFrameCount += 1
+        const elapsed = now - fpsWindowStart
+        if (elapsed >= 1000) {
+          streamFps.value = Number(((fpsFrameCount * 1000) / elapsed).toFixed(1))
+          fpsFrameCount = 0
+          fpsWindowStart = now
+        }
         if (prevUrl) window.setTimeout(() => URL.revokeObjectURL(prevUrl), 80)
       }
 
@@ -223,7 +238,7 @@ onBeforeUnmount(stopStream)
           class="stream-dot"
           :class="streaming ? 'is-live' : ''"
         />
-        <span>{{ streaming ? 'Đang phát trực tiếp (QVGA JPEG)' : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
+        <span>{{ streaming ? (streamFps > 0 ? `Đang phát trực tiếp · ${streamFps} FPS` : 'Đang phát trực tiếp (QVGA JPEG)') : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
       </div>
       <div class="stream-controls">
         <div

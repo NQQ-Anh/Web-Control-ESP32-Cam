@@ -550,7 +550,8 @@ static WiFiClientSecure *ensureTlsClient() {
 static Reply apiRequest(const char *method, const String &path,
                         const String &body = "", bool auth = false,
                         bool fresh = false, const char *extraName = nullptr,
-                        const String &extraValue = "") {
+                        const String &extraValue = "",
+                        uint32_t timeoutMs = 6500) {
   Reply reply;
   if (WiFi.status() != WL_CONNECTED || !clockReady) return reply;
 
@@ -570,7 +571,7 @@ static Reply apiRequest(const char *method, const String &path,
       resetTlsClient();
       continue;
     }
-    http.setTimeout(20000);
+    http.setTimeout((uint16_t)timeoutMs);
     http.addHeader("Accept", "application/json");
 
     if (auth) {
@@ -636,7 +637,7 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
       resetTlsClient();
       continue;
     }
-    http.setTimeout(5000);
+    http.setTimeout(2500);
     String authHdr = "Bearer ";
     authHdr += accessToken;
     http.addHeader("Authorization", authHdr);
@@ -651,6 +652,7 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
     }
     http.end();
     resetTlsClient();
+    // Neu socket keep-alive cu vua het han, thoat nhanh de khong khựng stream
     if (attempt == 0 && wasConnected) continue;
     break;
   }
@@ -970,6 +972,19 @@ static bool syncFromServer(bool forceFull) {
   return true;
 }
 
+static void enqueueCaptureRequestFromJsonLocked(JsonObject cap) {
+  const char *reqId = cap["request_id"] | "";
+  const char *modStr = cap["modality"] | "";
+  int capSlot = cap["slot_index"] | -1;
+  if (*reqId && strcmp(reqId, lastHandledCaptureId) != 0 && !captureJob.pending) {
+    captureJob.pending = true;
+    snprintf(captureJob.requestId, sizeof(captureJob.requestId), "%s", reqId);
+    captureJob.modality = (strcmp(modStr, "palm") == 0) ? BIO_PALM : BIO_FACE;
+    captureJob.slotIndex = capSlot;
+    snprintf(lastHandledCaptureId, sizeof(lastHandledCaptureId), "%s", reqId);
+  }
+}
+
 static bool pollCommands(uint32_t waitMs = 0, uint32_t *outElapsedMs = nullptr) {
   String path = "/device/commands/pending";
   if (waitMs > 0) {
@@ -977,7 +992,7 @@ static bool pollCommands(uint32_t waitMs = 0, uint32_t *outElapsedMs = nullptr) 
     path += String(waitMs);
   }
   uint32_t reqStartMs = millis();
-  Reply reply = apiRequest("GET", path, "", true, false);
+  Reply reply = apiRequest("GET", path, "", true, false, nullptr, "", waitMs + 4500);
   if (outElapsedMs) *outElapsedMs = millis() - reqStartMs;
   if (reply.status != 200) return false;
 
@@ -1010,17 +1025,7 @@ static bool pollCommands(uint32_t waitMs = 0, uint32_t *outElapsedMs = nullptr) 
     }
 
     if (meta["capture_request"].is<JsonObject>()) {
-      JsonObject cap = meta["capture_request"].as<JsonObject>();
-      const char *reqId = cap["request_id"] | "";
-      const char *modStr = cap["modality"] | "";
-      int capSlot = cap["slot_index"] | -1;
-      if (*reqId && strcmp(reqId, lastHandledCaptureId) != 0 && !captureJob.pending) {
-        captureJob.pending = true;
-        snprintf(captureJob.requestId, sizeof(captureJob.requestId), "%s", reqId);
-        captureJob.modality = (strcmp(modStr, "palm") == 0) ? BIO_PALM : BIO_FACE;
-        captureJob.slotIndex = capSlot;
-        snprintf(lastHandledCaptureId, sizeof(lastHandledCaptureId), "%s", reqId);
-      }
+      enqueueCaptureRequestFromJsonLocked(meta["capture_request"].as<JsonObject>());
     }
     unlockMutex();
   }
@@ -1173,7 +1178,12 @@ static void sendCaptureResultOnline() {
 
   String json;
   serializeJson(doc, json);
-  Reply reply = apiRequest("POST", String("/device/capture/") + reqId + "/result", json, true, true);
+  String capPath = String("/device/capture/") + reqId + "/result";
+  Reply reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 6000);
+  if (reply.status <= 0) {
+    resetTlsClient();
+    reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 6000);
+  }
   Serial.printf("[CAPTURE] Da gui ket qua %s (ok=%s) -> HTTP %d\n",
                 reqId.c_str(), resOk ? "true" : "false", reply.status);
 }
@@ -1205,10 +1215,17 @@ static void uploadStreamFrameIfDue() {
     free(localCopy);
     if (reply.status != 200) {
       Serial.printf("[STREAM] Upload frame HTTP %d\n", reply.status);
-    } else if (reply.body.indexOf("\"stream_active\":false") >= 0) {
-      lockMutex();
-      remoteStreamActive = false;
-      unlockMutex();
+    } else {
+      StaticJsonDocument<512> streamRes;
+      if (!deserializeJson(streamRes, reply.body)) {
+        bool active = streamRes["stream_active"] | true;
+        lockMutex();
+        if (!active) remoteStreamActive = false;
+        if (streamRes["capture_request"].is<JsonObject>()) {
+          enqueueCaptureRequestFromJsonLocked(streamRes["capture_request"].as<JsonObject>());
+        }
+        unlockMutex();
+      }
     }
   } else if (localCopy) {
     free(localCopy);
@@ -1333,6 +1350,7 @@ static void networkTask(void *param) {
       snprintf(reqSource, sizeof(reqSource), "%s", pendingReport.eventSource);
       reqConf = pendingReport.confidence;
     }
+    bool captureBusy = hasCaptureRes || captureJob.pending;
     unlockMutex();
 
     // Uu tien 0: Gui ket qua chup anh sinh trac cho Web ngay lap tuc
@@ -1340,8 +1358,10 @@ static void networkTask(void *param) {
       sendCaptureResultOnline();
     }
 
-    // Uu tien 1: Day stream frame neu Web dang xem truc tiep
-    uploadStreamFrameIfDue();
+    // Uu tien 1: Day stream frame neu Web dang xem truc tiep (tam nhuong socket neu dang chup mau)
+    if (!captureBusy) {
+      uploadStreamFrameIfDue();
+    }
 
     // Uu tien 2: Xac minh truy cap dong bo neu cache lan dau chua xong
     if (hasPending) {
@@ -1373,7 +1393,7 @@ static void networkTask(void *param) {
     // Uu tien 4: Poll lenh dieu khien + trang thai stream/capture
     uint32_t now = millis();
     static uint32_t commandPollIntervalMs = 350;
-    uint32_t effectiveInterval = remoteStreamActive ? 650 : commandPollIntervalMs;
+    uint32_t effectiveInterval = remoteStreamActive ? 2500 : commandPollIntervalMs;
     if ((uint32_t)(now - lastCommandPoll) >= effectiveInterval) {
       lockMutex();
       bool sharedBusy = pendingReport.pending || captureJob.pending || captureResult.ready ||
@@ -1451,6 +1471,16 @@ static void networkTask(void *param) {
 // =====================================================================
 //                       CAMERA & CHUAN BI KHUNG HINH
 // =====================================================================
+static void applyCameraQuality(int quality) {
+  static int lastQuality = -1;
+  if (quality == lastQuality) return;
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && s->set_quality) {
+    s->set_quality(s, quality);
+    lastQuality = quality;
+  }
+}
+
 static bool khoiTaoCamera() {
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -1767,6 +1797,7 @@ static void xuLyRemoteCaptureJob() {
   snprintf(loopCapTmp->requestId, sizeof(loopCapTmp->requestId), "%s", job.requestId);
 
   datFlash(FLASH_DUTY);
+  applyCameraQuality(12);
   delay(80);
   bool capOk = chupVaChuanBiKhung(nullptr, nullptr, nullptr, nullptr, true);
   datFlash(0);
@@ -1874,6 +1905,7 @@ static void thucHienDangKySerial(int slotIdx, BioModality mod, const char *name)
                 mod == BIO_PALM ? "LONG BAN TAY" : "KHUON MAT",
                 slotIdx, (name && *name) ? name : "Mac dinh");
   datFlash(FLASH_DUTY);
+  applyCameraQuality(12);
   delay(200);
   esp_task_wdt_reset();
 
@@ -2127,6 +2159,9 @@ void loop() {
   // Uu tien cao nhat: Xu ly yeu cau chup mau tu Web neu co
   xuLyRemoteCaptureJob();
 
+  // Dong bo chat luong JPEG dong: 24 (~5KB) khi stream de FPS muot, 12 khi quet/chup
+  applyCameraQuality(remoteStreamActive ? 24 : 12);
+
   // Dong bo trang thai cua tu Web
   if (isDoorUnlocked()) {
     if (trangThai != TT_MO_KHOA) {
@@ -2271,6 +2306,21 @@ void loop() {
 
       int bgMad = 0, frameMad = 0, skinPct = 0, roiMean = 0;
       bool frameDiffValid = false;
+      static uint32_t lastStreamBioCheckMs = 0;
+      const bool hasFaceDb = bioStore.hasSamples(BIO_FACE);
+      const bool hasPalmDb = bioStore.hasSamples(BIO_PALM);
+
+      // Khi dang xem Live Stream: uu tien giu FPS cao tren Core 1, chi quet dinh ky moi 1.5s neu da co mau luu
+      if (remoteStreamActive) {
+        bool dueScan = (hasFaceDb || hasPalmDb) && ((uint32_t)(millis() - lastStreamBioCheckMs) >= 1500);
+        if (!dueScan) {
+          chupKhungStreamChiJpeg();
+          delay(25);
+          break;
+        }
+        lastStreamBioCheckMs = millis();
+      }
+
       if (!chupVaChuanBiKhung(&bgMad, &frameMad, &skinPct, &roiMean, false, &frameDiffValid)) {
         delay(100);
         break;
@@ -2282,7 +2332,7 @@ void loop() {
         if (frameDiffValid && frameMad <= 3 && bgMad < 10) {
           capNhatNenTinh(false);
         }
-        delay(remoteStreamActive ? 90 : SCAN_IDLE_DELAY_MS);
+        delay(remoteStreamActive ? 30 : SCAN_IDLE_DELAY_MS);
         break;
       }
 
@@ -2302,8 +2352,6 @@ void loop() {
         break;
       }
 
-      const bool hasFaceDb = bioStore.hasSamples(BIO_FACE);
-      const bool hasPalmDb = bioStore.hasSamples(BIO_PALM);
       if ((!hasFaceDb && !hasPalmDb) || !loopVecBuf) {
         delay(SCAN_IDLE_DELAY_MS);
         break;

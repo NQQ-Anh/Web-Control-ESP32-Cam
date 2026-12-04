@@ -163,7 +163,7 @@ const captureSample = async (modality) => {
     const { data } = await api.post(`/devices/${targetDeviceId.value}/biometrics/capture`, {
       modality,
       slot_index: slotIndex.value,
-    })
+    }, { timeout: 25_000 })
     const result = data.data
     if (!Array.isArray(result?.vector) || !result.vector.length) {
       throw new Error('ESP32-CAM không trả về vector đặc trưng')

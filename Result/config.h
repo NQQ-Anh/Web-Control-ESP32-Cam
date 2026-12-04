@@ -114,7 +114,7 @@ static constexpr uint32_t THOI_GIAN_TAM_KHOA_MS     = 60000;  // Tam khoa 60s ne
 static constexpr int      SO_LAN_SAI_TOI_DA         = 5;
 static constexpr uint32_t SCAN_IDLE_DELAY_MS        = 220;    // Chu ky kiem tra khi ranh (ms)
 static constexpr uint32_t POST_UNLOCK_SETTLE_MS     = 1500;   // Cho on dinh khung hinh sau khi cua khoa lai
-static constexpr uint32_t STREAM_FRAME_INTERVAL_MS  = 180;    // ~5.5 FPS QVGA khi Web dang xem truc tiep
+static constexpr uint32_t STREAM_FRAME_INTERVAL_MS  = 50;     // Tu dieu toc FPS cao khi Web dang xem truc tiep
 
 // --- Mang & Dong bo Backend ---
 static constexpr uint32_t HEARTBEAT_MS     = 30000;

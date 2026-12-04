@@ -107,7 +107,8 @@ const enrollmentResult = async (req, res) => {
 
 const streamFrame = async (req, res) => {
     const result = streamHub.publishFrame(req.device.id, req.body);
-    return res.json({ success: true, ...result });
+    const meta = streamHub.getDeviceSessionMeta(req.device.id);
+    return res.json({ success: true, ...result, capture_request: meta.capture_request });
 };
 
 const captureResult = async (req, res) => {
