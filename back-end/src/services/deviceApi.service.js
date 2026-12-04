@@ -158,7 +158,7 @@ const pollDeviceChannel = async (deviceId, { waitMs = 0, signal } = {}) => {
     let commands = await listPendingCommands(deviceId, { waitMs: 0, signal });
     let meta = await getDeviceRuntimeMeta(deviceId);
 
-    if (commands.length > 0 || meta.capture_request !== null) {
+    if (commands.length > 0 || meta.capture_request !== null || (waitMs > 0 && meta.stream_active)) {
         return { commands, meta };
     }
 

@@ -13,6 +13,7 @@ const props = defineProps({
 
 const streaming = ref(false)
 const connecting = ref(false)
+const firstFrameLoaded = ref(false)
 const error = ref('')
 const imgSrc = ref('')
 const localOverlay = ref(props.overlayMode)
@@ -31,6 +32,7 @@ const stopStream = () => {
   }
   streaming.value = false
   connecting.value = false
+  firstFrameLoaded.value = false
   imgSrc.value = ''
 }
 
@@ -38,6 +40,7 @@ const startStream = async () => {
   if (!props.deviceId) return
   error.value = ''
   connecting.value = true
+  firstFrameLoaded.value = false
   try {
     const { data } = await api.post(`/devices/${props.deviceId}/stream-token`)
     const token = data.data?.token
@@ -62,6 +65,7 @@ const startStream = async () => {
 const handleImageLoad = () => {
   error.value = ''
   connecting.value = false
+  firstFrameLoaded.value = true
 }
 
 const handleImageError = () => {
@@ -132,6 +136,7 @@ onBeforeUnmount(stopStream)
         <Button
           v-if="!streaming"
           type="button"
+          label="Xem trực tiếp"
           class="button-primary"
           :disabled="!online || connecting"
           :loading="connecting"
@@ -139,17 +144,18 @@ onBeforeUnmount(stopStream)
         >
           <template #icon>
             <Video :size="15" />
-          </template><span>Xem trực tiếp</span>
+          </template>
         </Button>
         <Button
           v-else
           type="button"
+          label="Dừng xem"
           class="button-danger-outline"
           @click="stopStream"
         >
           <template #icon>
             <VideoOff :size="15" />
-          </template><span>Dừng xem</span>
+          </template>
         </Button>
       </div>
     </div>
@@ -157,6 +163,7 @@ onBeforeUnmount(stopStream)
     <div class="stream-viewport">
       <img
         v-if="streaming && imgSrc"
+        v-show="firstFrameLoaded"
         :src="imgSrc"
         alt="Luồng trực tiếp ESP32-CAM"
         class="stream-img"
@@ -164,7 +171,15 @@ onBeforeUnmount(stopStream)
         @error="handleImageError"
       >
       <div
-        v-else
+        v-if="streaming && !firstFrameLoaded"
+        class="stream-connecting"
+      >
+        <ProgressSpinner style="width: 28px; height: 28px" />
+        <strong>Đang chờ khung hình từ ESP32-CAM...</strong>
+        <small>Đang đánh thức luồng camera qua HTTPS.</small>
+      </div>
+      <div
+        v-if="!streaming"
         class="stream-placeholder"
       >
         <ScanFace
@@ -180,12 +195,13 @@ onBeforeUnmount(stopStream)
         <Button
           v-if="error && online"
           type="button"
+          label="Thử kết nối lại"
           class="button-secondary"
           @click="startStream"
         >
           <template #icon>
             <RefreshCw :size="14" />
-          </template><span>Thử kết nối lại</span>
+          </template>
         </Button>
       </div>
 

@@ -24,6 +24,7 @@ const permissions = ref([])
 const enrollments = ref([])
 const commands = ref([])
 const bioSlots = ref([])
+const bioError = ref('')
 const enrollDialogOpen = ref(false)
 const enrollTargetSlot = ref(0)
 const credential = ref('')
@@ -75,14 +76,20 @@ const load = async (silent = false) => {
       enrollments.value = enrollmentResponse.data.data
     }
     if (resource.value === 'devices') {
-      const [eventResponse, commandResponse, bioResponse] = await Promise.all([
+      bioError.value = ''
+      const [eventRes, commandRes, bioRes] = await Promise.allSettled([
         api.get(`/devices/${route.params.id}/events`, { params: { limit: 8 } }),
         api.get(`/devices/${route.params.id}/commands`, { params: { limit: 8 } }),
         api.get(`/devices/${route.params.id}/biometrics`),
       ])
-      events.value = eventResponse.data.data
-      commands.value = commandResponse.data.data
-      bioSlots.value = bioResponse.data.data?.slots || []
+      if (eventRes.status === 'fulfilled') events.value = eventRes.value.data.data
+      if (commandRes.status === 'fulfilled') commands.value = commandRes.value.data.data
+      if (bioRes.status === 'fulfilled') {
+        bioSlots.value = bioRes.value.data.data?.slots || []
+      } else {
+        bioSlots.value = []
+        bioError.value = apiMessage(bioRes.reason, 'Không tải được danh sách 5 slot sinh trắc học (kiểm tra back-end & SQL migration).')
+      }
     }
   } catch (requestError) { error.value = apiMessage(requestError, 'Không thể tải chi tiết') }
   finally { if (!silent) loading.value = false }
@@ -256,22 +263,24 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
         </div>
         <div class="device-control-actions">
           <Button
+            label="Mở cửa & Bật sinh trắc"
             class="button-primary"
             :disabled="!record.is_active || record.status !== 'online'"
             @click="issueCommand('unlock')"
           >
             <template #icon>
               <KeyRound :size="16" />
-            </template><span>Mở cửa & Bật sinh trắc</span>
+            </template>
           </Button>
           <Button
+            label="Khóa cửa & Tắt sinh trắc"
             class="button-danger-outline"
             :disabled="!record.is_active || record.status !== 'online'"
             @click="issueCommand('lock')"
           >
             <template #icon>
               <LockKeyhole :size="16" />
-            </template><span>Khóa cửa & Tắt sinh trắc</span>
+            </template>
           </Button>
           <Button
             class="button-secondary"
@@ -351,15 +360,29 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer))
           <div><h2>Sinh trắc học trên ESP32-CAM (tối đa 5 người)</h2><p>Slot 0 dành cho Chủ nhà; Slot 1–4 dành cho Người nhà. Mỗi loại lưu tối đa 5 mẫu vector.</p></div>
           <Button
             v-if="canOperate"
+            label="Đăng ký khuôn mặt & tay"
             class="button-primary"
             @click="openSlotEnroll(bioSlots.find((s) => !s.occupied)?.slot_index ?? 0)"
           >
             <template #icon>
               <Plus :size="15" />
-            </template><span>Đăng ký khuôn mặt & tay</span>
+            </template>
           </Button>
         </div>
-        <div class="bio-slot-list">
+        <div
+          v-if="bioError"
+          class="inline-error"
+        >
+          <CircleAlert :size="16" /><span>{{ bioError }}</span><Button
+            label="Thử lại"
+            class="button-link"
+            @click="load(true)"
+          />
+        </div>
+        <div
+          v-if="bioSlots.length"
+          class="bio-slot-list"
+        >
           <div
             v-for="slot in bioSlots"
             :key="slot.slot_index"

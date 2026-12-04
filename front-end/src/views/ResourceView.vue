@@ -343,12 +343,13 @@ onMounted(async () => { await loadOptions(); await load() })
         </Button>
         <Button
           v-if="resource === 'users' && canWrite"
+          label="Đăng ký người & sinh trắc"
           class="button-secondary"
           @click="bioEnrollOpen = true"
         >
           <template #icon>
             <Fingerprint :size="16" />
-          </template><span>Đăng ký người & sinh trắc</span>
+          </template>
         </Button>
         <Button
           v-if="config.createAllowed && canWrite"

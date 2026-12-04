@@ -39,6 +39,20 @@ struct BioSlot {
   float palmSamples[MAX_SAMPLES_PER_MODALITY][PALM_VEC_DIM];
 };
 
+// Ban sao nhe (~104 byte) de dung an toan tren stack ma khong keo theo mang vector
+struct BioSlotInfo {
+  bool occupied;
+  bool isOwner;
+  bool dirty;
+  uint64_t version;
+  char userId[40];
+  char name[48];
+  uint16_t faceDim;
+  uint8_t faceCount;
+  uint16_t palmDim;
+  uint8_t palmCount;
+};
+
 struct BioMatchResult {
   bool matched;
   int slotIndex;

@@ -37,6 +37,7 @@ public:
 
   bool hasSamples(BioModality mod) const;
   bool getSlotCopy(int slotIndex, BioSlot &outSlot) const;
+  bool getSlotInfo(int slotIndex, BioSlotInfo &outInfo) const;
   uint64_t getSlotVersion(int slotIndex) const;
   bool isSlotDirty(int slotIndex) const;
   bool isSlotOccupied(int slotIndex) const;

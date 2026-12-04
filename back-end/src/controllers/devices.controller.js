@@ -102,6 +102,7 @@ const stream = async (req, res) => {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    res.write('\r\n');
 
     streamHub.addViewer(deviceId, res);
 
@@ -119,7 +120,7 @@ const stream = async (req, res) => {
     }, 5 * 60_000);
     if (typeof maxSessionTimer.unref === 'function') maxSessionTimer.unref();
 
-    req.on('close', cleanup);
+    // Chỉ lắng nghe res ('close'/'error'); trên Node >= 16 req 'close' nổ ngay khi đọc xong GET header.
     res.on('close', cleanup);
     res.on('error', cleanup);
 };

@@ -56,7 +56,8 @@ String bioEncodeFloat32Base64(const float *vec, uint16_t dim) {
   if (!vec || dim == 0 || dim > MAX_FACE_VEC_DIM) return "";
   const size_t rawLen = (size_t)dim * sizeof(float);
   size_t maxOut = ((rawLen + 2) / 3) * 4 + 4;
-  uint8_t *outBuf = (uint8_t *)malloc(maxOut);
+  uint8_t *outBuf = (uint8_t *)ps_malloc(maxOut);
+  if (!outBuf) outBuf = (uint8_t *)malloc(maxOut);
   if (!outBuf) return "";
   size_t written = 0;
   int rc = mbedtls_base64_encode(outBuf, maxOut, &written, (const uint8_t *)vec, rawLen);
@@ -75,7 +76,8 @@ bool bioDecodeFloat32Base64(const char *b64, float *outVec, uint16_t maxDim, uin
   if (!b64 || !*b64 || !outVec || maxDim == 0) return false;
   const size_t inLen = strlen(b64);
   const size_t maxBytes = (size_t)maxDim * sizeof(float) + 8;
-  uint8_t *rawBuf = (uint8_t *)malloc(maxBytes);
+  uint8_t *rawBuf = (uint8_t *)ps_malloc(maxBytes);
+  if (!rawBuf) rawBuf = (uint8_t *)malloc(maxBytes);
   if (!rawBuf) return false;
   size_t decodedLen = 0;
   int rc = mbedtls_base64_decode(rawBuf, maxBytes, &decodedLen, (const uint8_t *)b64, inLen);
@@ -429,6 +431,24 @@ bool BiometricStore::getSlotCopy(int slotIndex, BioSlot &outSlot) const {
   if (!initialized_ || slotIndex < 0 || slotIndex >= MAX_BIO_SLOTS) return false;
   xSemaphoreTake(mutex_, portMAX_DELAY);
   memcpy(&outSlot, &slots_[slotIndex], sizeof(BioSlot));
+  xSemaphoreGive(mutex_);
+  return true;
+}
+
+bool BiometricStore::getSlotInfo(int slotIndex, BioSlotInfo &outInfo) const {
+  if (!initialized_ || slotIndex < 0 || slotIndex >= MAX_BIO_SLOTS) return false;
+  xSemaphoreTake(mutex_, portMAX_DELAY);
+  const BioSlot &s = slots_[slotIndex];
+  outInfo.occupied = s.occupied;
+  outInfo.isOwner = s.isOwner;
+  outInfo.dirty = s.dirty;
+  outInfo.version = s.version;
+  snprintf(outInfo.userId, sizeof(outInfo.userId), "%s", s.userId);
+  snprintf(outInfo.name, sizeof(outInfo.name), "%s", s.name);
+  outInfo.faceDim = s.faceDim;
+  outInfo.faceCount = s.faceCount;
+  outInfo.palmDim = s.palmDim;
+  outInfo.palmCount = s.palmCount;
   xSemaphoreGive(mutex_);
   return true;
 }

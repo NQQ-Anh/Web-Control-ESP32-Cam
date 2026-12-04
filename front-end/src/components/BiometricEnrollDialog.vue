@@ -385,6 +385,7 @@ const submit = async () => {
             </div>
             <Button
               type="button"
+              label="Chụp khuôn mặt"
               class="button-secondary"
               :disabled="!isDeviceOnline || capturing || faceSamples.length >= 5"
               :loading="capturing && activeModality === 'face'"
@@ -392,7 +393,7 @@ const submit = async () => {
             >
               <template #icon>
                 <ScanFace :size="15" />
-              </template><span>Chụp khuôn mặt</span>
+              </template>
             </Button>
           </div>
           <div
@@ -430,6 +431,7 @@ const submit = async () => {
             </div>
             <Button
               type="button"
+              label="Chụp lòng bàn tay"
               class="button-secondary"
               :disabled="!isDeviceOnline || capturing || palmSamples.length >= 5"
               :loading="capturing && activeModality === 'palm'"
@@ -437,7 +439,7 @@ const submit = async () => {
             >
               <template #icon>
                 <Camera :size="15" />
-              </template><span>Chụp lòng bàn tay</span>
+              </template>
             </Button>
           </div>
           <div

@@ -35,7 +35,7 @@
 #include <strings.h>
 
 // Stack cho loopTask (chay camera + AI); networkTask dung stack rieng 16 KB
-SET_LOOP_TASK_STACK_SIZE(12 * 1024);
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 static constexpr int CAM_W = 320;
 static constexpr int CAM_H = 240;
@@ -114,11 +114,13 @@ static RemoteCaptureJob captureJob{};
 static RemoteCaptureResult captureResult{};
 static char lastHandledCaptureId[48] = {0};
 
-// Bo dem camera & chuyen dong (PSRAM)
+// Bo dem camera, chuyen dong & vector (PSRAM - tranh tran stack FreeRTOS)
 static uint8_t *anhRgb = nullptr;           // 320x240x3 BGR888 trong PSRAM
 static uint8_t *gray160x120 = nullptr;      // 160x120 grayscale trong PSRAM
 static uint8_t *refGray160x120 = nullptr;   // Nen tinh 160x120 trong PSRAM
 static uint8_t *prevGray160x120 = nullptr;  // Khung truoc do 160x120 trong PSRAM
+static float *loopVecBuf = nullptr;         // 512 floats dung chung tren Core 1
+static RemoteCaptureResult *loopCapTmp = nullptr; // Buffer chup mau Web tren Core 1
 static bool hasRefGray = false;
 static bool hasPrevGray = false;
 static int staticBgTicks = 0;
@@ -726,24 +728,38 @@ static bool acknowledge(const String &id, bool ok, const char *errMsg = nullptr)
 }
 
 static bool uploadDirtyOfflineSlot(int slotIndex) {
-  BioSlot s{};
-  if (!bioStore.getSlotCopy(slotIndex, s) || !s.occupied || !s.dirty) return true;
-  if (s.faceCount == 0 && s.palmCount == 0) return true;
+  BioSlot *s = (BioSlot *)ps_malloc(sizeof(BioSlot));
+  if (!s) s = (BioSlot *)malloc(sizeof(BioSlot));
+  if (!s) return false;
+  memset(s, 0, sizeof(BioSlot));
+
+  if (!bioStore.getSlotCopy(slotIndex, *s) || !s->occupied || !s->dirty) {
+    free(s);
+    return true;
+  }
+  if (s->faceCount == 0 && s->palmCount == 0) {
+    free(s);
+    return true;
+  }
 
   DynamicJsonDocument doc(32768);
-  if (s.userId[0] && isValidUuid(s.userId)) doc["user_id"] = s.userId;
-  if (s.name[0]) doc["full_name"] = s.name;
+  if (s->userId[0] && isValidUuid(s->userId)) doc["user_id"] = s->userId;
+  if (s->name[0]) doc["full_name"] = s->name;
 
   JsonArray faces = doc.createNestedArray("face_vectors_b64");
-  for (uint8_t i = 0; i < s.faceCount; i++) {
-    String b64 = bioEncodeFloat32Base64(s.faceSamples[i], s.faceDim);
+  for (uint8_t i = 0; i < s->faceCount; i++) {
+    String b64 = bioEncodeFloat32Base64(s->faceSamples[i], s->faceDim);
     if (b64.length()) faces.add(b64);
   }
   JsonArray palms = doc.createNestedArray("palm_vectors_b64");
-  for (uint8_t i = 0; i < s.palmCount; i++) {
-    String b64 = bioEncodeFloat32Base64(s.palmSamples[i], s.palmDim);
+  for (uint8_t i = 0; i < s->palmCount; i++) {
+    String b64 = bioEncodeFloat32Base64(s->palmSamples[i], s->palmDim);
     if (b64.length()) palms.add(b64);
   }
+
+  String fallbackName(s->name);
+  free(s);
+  s = nullptr;
 
   String json;
   serializeJson(doc, json);
@@ -756,7 +772,7 @@ static bool uploadDirtyOfflineSlot(int slotIndex) {
   DynamicJsonDocument resDoc(2048);
   if (deserializeJson(resDoc, reply.body) || !(resDoc["success"] | false)) return false;
   const char *srvUserId = resDoc["data"]["user_id"] | "";
-  const char *srvName = resDoc["data"]["full_name"] | s.name;
+  const char *srvName = resDoc["data"]["full_name"] | fallbackName.c_str();
   uint64_t srvVer = (uint64_t)(resDoc["data"]["template_version"] | (unsigned long long)millis());
   bioStore.markSlotSyncedFromSerial(slotIndex, srvUserId, srvName, srvVer);
   Serial.printf("[SYNC-BIO] Da day slot %d (dang ky Serial) len server (user=%s).\n", slotIndex, srvUserId);
@@ -790,9 +806,12 @@ static bool pullSlotFromServer(int slotIndex) {
 
   float *faceFlat = (float *)ps_malloc(sizeof(float) * MAX_SAMPLES_PER_MODALITY * MAX_FACE_VEC_DIM);
   float *palmFlat = (float *)ps_malloc(sizeof(float) * MAX_SAMPLES_PER_MODALITY * PALM_VEC_DIM);
-  if (!faceFlat || !palmFlat) {
+  float *tmpVec = (float *)ps_malloc(sizeof(float) * MAX_FACE_VEC_DIM);
+  if (!tmpVec) tmpVec = (float *)malloc(sizeof(float) * MAX_FACE_VEC_DIM);
+  if (!faceFlat || !palmFlat || !tmpVec) {
     if (faceFlat) free(faceFlat);
     if (palmFlat) free(palmFlat);
+    if (tmpVec) free(tmpVec);
     return false;
   }
 
@@ -803,11 +822,10 @@ static bool pullSlotFromServer(int slotIndex) {
       if (faceCount >= MAX_SAMPLES_PER_MODALITY) break;
       const char *b64 = v | "";
       uint16_t d = 0;
-      float tmp[MAX_FACE_VEC_DIM];
-      if (bioDecodeFloat32Base64(b64, tmp, MAX_FACE_VEC_DIM, d)) {
+      if (bioDecodeFloat32Base64(b64, tmpVec, MAX_FACE_VEC_DIM, d)) {
         if (faceDim == 0) faceDim = d;
         if (d == faceDim) {
-          memcpy(faceFlat + (size_t)faceCount * faceDim, tmp, sizeof(float) * faceDim);
+          memcpy(faceFlat + (size_t)faceCount * faceDim, tmpVec, sizeof(float) * faceDim);
           faceCount++;
         }
       }
@@ -821,11 +839,10 @@ static bool pullSlotFromServer(int slotIndex) {
       if (palmCount >= MAX_SAMPLES_PER_MODALITY) break;
       const char *b64 = v | "";
       uint16_t d = 0;
-      float tmp[PALM_VEC_DIM];
-      if (bioDecodeFloat32Base64(b64, tmp, PALM_VEC_DIM, d)) {
+      if (bioDecodeFloat32Base64(b64, tmpVec, PALM_VEC_DIM, d)) {
         if (palmDim == 0) palmDim = d;
         if (d == palmDim) {
-          memcpy(palmFlat + (size_t)palmCount * palmDim, tmp, sizeof(float) * palmDim);
+          memcpy(palmFlat + (size_t)palmCount * palmDim, tmpVec, sizeof(float) * palmDim);
           palmCount++;
         }
       }
@@ -837,6 +854,7 @@ static bool pullSlotFromServer(int slotIndex) {
       faceDim, faceCount, faceFlat,
       palmDim, palmCount, palmFlat);
 
+  free(tmpVec);
   free(faceFlat);
   free(palmFlat);
   if (ok) {
@@ -1118,34 +1136,46 @@ static bool sendAccessEventOnline(const char *userId, const char *decision,
 }
 
 static void sendCaptureResultOnline() {
-  RemoteCaptureResult res{};
+  RemoteCaptureResult *res = (RemoteCaptureResult *)ps_malloc(sizeof(RemoteCaptureResult));
+  if (!res) res = (RemoteCaptureResult *)malloc(sizeof(RemoteCaptureResult));
+  if (!res) return;
+
   lockMutex();
   if (!captureResult.ready) {
     unlockMutex();
+    free(res);
     return;
   }
-  memcpy(&res, &captureResult, sizeof(RemoteCaptureResult));
+  memcpy(res, &captureResult, sizeof(RemoteCaptureResult));
   captureResult.ready = false;
   unlockMutex();
 
-  if (!ensureToken()) return;
+  if (!ensureToken()) {
+    free(res);
+    return;
+  }
 
   DynamicJsonDocument doc(4096);
-  doc["ok"] = res.ok;
-  doc["modality"] = (res.modality == BIO_PALM) ? "palm" : "face";
-  if (res.ok) {
-    doc["dim"] = res.dim;
-    doc["quality"] = res.quality;
-    doc["vector_b64"] = bioEncodeFloat32Base64(res.vector, res.dim);
+  doc["ok"] = res->ok;
+  doc["modality"] = (res->modality == BIO_PALM) ? "palm" : "face";
+  if (res->ok) {
+    doc["dim"] = res->dim;
+    doc["quality"] = res->quality;
+    doc["vector_b64"] = bioEncodeFloat32Base64(res->vector, res->dim);
   } else {
-    doc["error_message"] = res.errorMsg[0] ? res.errorMsg : "Khong thu duoc mau hop le";
+    doc["error_message"] = res->errorMsg[0] ? res->errorMsg : "Khong thu duoc mau hop le";
   }
+
+  String reqId(res->requestId);
+  bool resOk = res->ok;
+  free(res);
+  res = nullptr;
 
   String json;
   serializeJson(doc, json);
-  Reply reply = apiRequest("POST", String("/device/capture/") + res.requestId + "/result", json, true, true);
+  Reply reply = apiRequest("POST", String("/device/capture/") + reqId + "/result", json, true, true);
   Serial.printf("[CAPTURE] Da gui ket qua %s (ok=%s) -> HTTP %d\n",
-                res.requestId, res.ok ? "true" : "false", reply.status);
+                reqId.c_str(), resOk ? "true" : "false", reply.status);
 }
 
 static void uploadStreamFrameIfDue() {
@@ -1173,7 +1203,9 @@ static void uploadStreamFrameIfDue() {
     lastStreamFrameUploadMs = millis();
     Reply reply = apiPostBinary("/device/stream/frame", localCopy, copyLen, "image/jpeg");
     free(localCopy);
-    if (reply.status == 200 && reply.body.indexOf("\"stream_active\":false") >= 0) {
+    if (reply.status != 200) {
+      Serial.printf("[STREAM] Upload frame HTTP %d\n", reply.status);
+    } else if (reply.body.indexOf("\"stream_active\":false") >= 0) {
       lockMutex();
       remoteStreamActive = false;
       unlockMutex();
@@ -1602,7 +1634,7 @@ static void baoThatBai(const char *lyDo, float score) {
 }
 
 static bool xacMinhVaMoKhoa(const char *kieuNhanDien, const char *eventSource,
-                            const BioSlot &matchedSlot, float confidence) {
+                            const BioSlotInfo &matchedSlot, float confidence) {
   const char *userId = matchedSlot.userId;
   bool uuidHopLe = isValidUuid(userId);
 
@@ -1718,6 +1750,7 @@ static bool xacMinhVaMoKhoa(const char *kieuNhanDien, const char *eventSource,
 //                   XU LY YEU CAU CHUP MAU TU WEB
 // =====================================================================
 static void xuLyRemoteCaptureJob() {
+  if (!loopCapTmp) return;
   RemoteCaptureJob job{};
   lockMutex();
   if (!captureJob.pending) {
@@ -1728,10 +1761,10 @@ static void xuLyRemoteCaptureJob() {
   captureJob.pending = false;
   unlockMutex();
 
-  RemoteCaptureResult res{};
-  res.ready = true;
-  res.modality = job.modality;
-  snprintf(res.requestId, sizeof(res.requestId), "%s", job.requestId);
+  memset(loopCapTmp, 0, sizeof(RemoteCaptureResult));
+  loopCapTmp->ready = true;
+  loopCapTmp->modality = job.modality;
+  snprintf(loopCapTmp->requestId, sizeof(loopCapTmp->requestId), "%s", job.requestId);
 
   datFlash(FLASH_DUTY);
   delay(80);
@@ -1739,26 +1772,26 @@ static void xuLyRemoteCaptureJob() {
   datFlash(0);
 
   if (!capOk) {
-    res.ok = false;
-    snprintf(res.errorMsg, sizeof(res.errorMsg), "Khong doc duoc khung hinh camera");
+    loopCapTmp->ok = false;
+    snprintf(loopCapTmp->errorMsg, sizeof(loopCapTmp->errorMsg), "Khong doc duoc khung hinh camera");
   } else if (job.modality == BIO_FACE) {
-    res.ok = bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H,
-                                         res.vector, res.dim, res.quality,
-                                         res.errorMsg, sizeof(res.errorMsg));
+    loopCapTmp->ok = bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H,
+                                                 loopCapTmp->vector, loopCapTmp->dim, loopCapTmp->quality,
+                                                 loopCapTmp->errorMsg, sizeof(loopCapTmp->errorMsg));
   } else {
-    res.ok = bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, true,
-                                         res.vector, res.dim, res.quality,
-                                         res.errorMsg, sizeof(res.errorMsg));
+    loopCapTmp->ok = bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, true,
+                                                 loopCapTmp->vector, loopCapTmp->dim, loopCapTmp->quality,
+                                                 loopCapTmp->errorMsg, sizeof(loopCapTmp->errorMsg));
   }
 
   lockMutex();
-  memcpy(&captureResult, &res, sizeof(RemoteCaptureResult));
+  memcpy(&captureResult, loopCapTmp, sizeof(RemoteCaptureResult));
   unlockMutex();
 
   Serial.printf("[CAPTURE] Hoan tat %s: ok=%s dim=%u qual=%.2f %s\n",
                 job.modality == BIO_PALM ? "PALM" : "FACE",
-                res.ok ? "YES" : "NO", res.dim, res.quality,
-                res.ok ? "" : res.errorMsg);
+                loopCapTmp->ok ? "YES" : "NO", loopCapTmp->dim, loopCapTmp->quality,
+                loopCapTmp->ok ? "" : loopCapTmp->errorMsg);
 }
 
 // =====================================================================
@@ -1813,12 +1846,13 @@ static void inTrangThaiHeThong() {
                 (unsigned long)offlineElapsedS,
                 (unsigned long)failsafeTotalS,
                 serOver ? "ON" : "OFF");
-  Serial.printf("Cache=%s | SyncVer=%ld | FreeHeap=%u | InternalFree=%u | FreePSRAM=%u | LastAI=%lums\n",
+  Serial.printf("Cache=%s | SyncVer=%ld | FreeHeap=%u | InternalFree=%u | FreePSRAM=%u | StackMinFree=%u | LastAI=%lums\n",
                 cacheOk ? "OK" : "WAIT",
                 syncVer,
                 (unsigned)ESP.getFreeHeap(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                (unsigned)uxTaskGetStackHighWaterMark(NULL),
                 (unsigned long)lastBioLatencyMs);
   Serial.printf("Nguong: Mat=%.2f | Tay=%.2f | esp-dl detector=%d | S8=%d\n",
                 NGUONG_KHUON_MAT, NGUONG_BAN_TAY,
@@ -1828,6 +1862,10 @@ static void inTrangThaiHeThong() {
 }
 
 static void thucHienDangKySerial(int slotIdx, BioModality mod, const char *name) {
+  if (!loopVecBuf) {
+    Serial.println("[SERIAL-ENROLL] Buffer vector chua san sang.");
+    return;
+  }
   if (slotIdx < 0 || slotIdx >= MAX_BIO_SLOTS) {
     Serial.println("[SERIAL-ENROLL] Slot phai tu 0 den 4 (0=Chu nha, 1..4=Nguoi nha).");
     return;
@@ -1846,14 +1884,13 @@ static void thucHienDangKySerial(int slotIdx, BioModality mod, const char *name)
     return;
   }
 
-  float vec[MAX_FACE_VEC_DIM];
   uint16_t dim = 0;
   float quality = 0.0f;
   char errMsg[96] = {0};
 
   bool ok = (mod == BIO_FACE)
-    ? bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, vec, dim, quality, errMsg, sizeof(errMsg))
-    : bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, true, vec, dim, quality, errMsg, sizeof(errMsg));
+    ? bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, loopVecBuf, dim, quality, errMsg, sizeof(errMsg))
+    : bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, true, loopVecBuf, dim, quality, errMsg, sizeof(errMsg));
 
   if (!ok) {
     Serial.printf("[SERIAL-ENROLL] That bai: %s\n", errMsg);
@@ -1861,7 +1898,7 @@ static void thucHienDangKySerial(int slotIdx, BioModality mod, const char *name)
   }
 
   int count = 0;
-  if (bioStore.addSample(slotIdx, mod, vec, dim, name, true, &count)) {
+  if (bioStore.addSample(slotIdx, mod, loopVecBuf, dim, name, true, &count)) {
     Serial.printf("[SERIAL-ENROLL] Thanh cong! Slot %d hien co %d/%d mau %s (chat luong=%.0f%%, danh dau cho dong bo Web).\n",
                   slotIdx, count, MAX_SAMPLES_PER_MODALITY,
                   mod == BIO_PALM ? "tay" : "mat", quality * 100.0f);
@@ -2042,7 +2079,10 @@ void setup() {
   refGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   prevGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   streamJpegBuf = (uint8_t *)ps_malloc(MAX_STREAM_JPEG_BYTES);
-  if (!anhRgb || !gray160x120 || !refGray160x120 || !prevGray160x120 || !streamJpegBuf) {
+  loopVecBuf = (float *)ps_malloc(sizeof(float) * MAX_FACE_VEC_DIM);
+  loopCapTmp = (RemoteCaptureResult *)ps_malloc(sizeof(RemoteCaptureResult));
+  if (!anhRgb || !gray160x120 || !refGray160x120 || !prevGray160x120 || !streamJpegBuf ||
+      !loopVecBuf || !loopCapTmp) {
     dungLai("[LOI] Khong cap phat duoc bo dem anh trong PSRAM", true);
   }
 
@@ -2103,19 +2143,18 @@ void loop() {
   }
 
   // Test thu cong qua Serial ('f' = face, 'p' = palm)
-  if (forcePalmTest || forceFaceTest) {
+  if ((forcePalmTest || forceFaceTest) && loopVecBuf) {
     if (chupVaChuanBiKhung(nullptr, nullptr, nullptr, nullptr, true)) {
-      float vec[MAX_FACE_VEC_DIM];
       uint16_t dim = 0;
       float qual = 0.0f;
       char err[96] = {0};
 
       if (forceFaceTest) {
-        if (bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, vec, dim, qual, err, sizeof(err))) {
+        if (bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, loopVecBuf, dim, qual, err, sizeof(err))) {
           BioMatchResult m{};
-          bioStore.match(BIO_FACE, vec, dim, NGUONG_KHUON_MAT, m);
-          BioSlot s{};
-          if (m.slotIndex >= 0) bioStore.getSlotCopy(m.slotIndex, s);
+          bioStore.match(BIO_FACE, loopVecBuf, dim, NGUONG_KHUON_MAT, m);
+          BioSlotInfo s{};
+          if (m.slotIndex >= 0) bioStore.getSlotInfo(m.slotIndex, s);
           Serial.printf("[TEST-FACE] matched=%s slot=%d (%s) score=%.4f (nguong=%.2f) qual=%.2f\n",
                         m.matched ? "YES" : "NO", m.slotIndex,
                         m.slotIndex >= 0 ? s.name : "-", m.score, NGUONG_KHUON_MAT, qual);
@@ -2124,11 +2163,11 @@ void loop() {
         }
       }
       if (forcePalmTest) {
-        if (bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, false, vec, dim, qual, err, sizeof(err))) {
+        if (bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, false, loopVecBuf, dim, qual, err, sizeof(err))) {
           BioMatchResult m{};
-          bioStore.match(BIO_PALM, vec, dim, NGUONG_BAN_TAY, m);
-          BioSlot s{};
-          if (m.slotIndex >= 0) bioStore.getSlotCopy(m.slotIndex, s);
+          bioStore.match(BIO_PALM, loopVecBuf, dim, NGUONG_BAN_TAY, m);
+          BioSlotInfo s{};
+          if (m.slotIndex >= 0) bioStore.getSlotInfo(m.slotIndex, s);
           Serial.printf("[TEST-PALM] matched=%s slot=%d (%s) score=%.4f (nguong=%.2f) qual=%.2f\n",
                         m.matched ? "YES" : "NO", m.slotIndex,
                         m.slotIndex >= 0 ? s.name : "-", m.score, NGUONG_BAN_TAY, qual);
@@ -2198,20 +2237,19 @@ void loop() {
         break;
       }
 
-      if (cheDoThu) {
+      if (cheDoThu && loopVecBuf) {
         if (chupVaChuanBiKhung(nullptr, nullptr, nullptr, nullptr, true)) {
-          float vec[MAX_FACE_VEC_DIM];
           uint16_t dim = 0;
           float qual = 0.0f;
           char err[96] = {0};
-          if (bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, vec, dim, qual, err, sizeof(err))) {
+          if (bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, loopVecBuf, dim, qual, err, sizeof(err))) {
             BioMatchResult m{};
-            bioStore.match(BIO_FACE, vec, dim, NGUONG_KHUON_MAT, m);
+            bioStore.match(BIO_FACE, loopVecBuf, dim, NGUONG_KHUON_MAT, m);
             Serial.printf("[THU-FACE] slot=%d score=%.3f\n", m.slotIndex, m.score);
           }
-          if (bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, false, vec, dim, qual, err, sizeof(err))) {
+          if (bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, false, loopVecBuf, dim, qual, err, sizeof(err))) {
             BioMatchResult m{};
-            bioStore.match(BIO_PALM, vec, dim, NGUONG_BAN_TAY, m);
+            bioStore.match(BIO_PALM, loopVecBuf, dim, NGUONG_BAN_TAY, m);
             Serial.printf("[THU-PALM] slot=%d score=%.3f\n", m.slotIndex, m.score);
           }
         }
@@ -2266,30 +2304,29 @@ void loop() {
 
       const bool hasFaceDb = bioStore.hasSamples(BIO_FACE);
       const bool hasPalmDb = bioStore.hasSamples(BIO_PALM);
-      if (!hasFaceDb && !hasPalmDb) {
+      if ((!hasFaceDb && !hasPalmDb) || !loopVecBuf) {
         delay(SCAN_IDLE_DELAY_MS);
         break;
       }
 
       uint32_t t0 = millis();
-      float vec[MAX_FACE_VEC_DIM];
       uint16_t dim = 0;
       float qual = 0.0f;
       char err[96] = {0};
 
       // 1. Thu phat hien & nhan dien khuon mat truoc
       bool detectedFace = false;
-      if (hasFaceDb && bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, vec, dim, qual, err, sizeof(err))) {
+      if (hasFaceDb && bioEngine.extractFaceVector(anhRgb, CAM_W, CAM_H, loopVecBuf, dim, qual, err, sizeof(err))) {
         detectedFace = true;
         lastBioLatencyMs = millis() - t0;
         BioMatchResult m{};
-        bioStore.match(BIO_FACE, vec, dim, NGUONG_KHUON_MAT, m);
+        bioStore.match(BIO_FACE, loopVecBuf, dim, NGUONG_KHUON_MAT, m);
         if (m.matched && m.slotIndex >= 0) {
-          BioSlot slotCopy{};
-          bioStore.getSlotCopy(m.slotIndex, slotCopy);
+          BioSlotInfo slotInfo{};
+          bioStore.getSlotInfo(m.slotIndex, slotInfo);
           Serial.printf("[FACE] Khop Slot %d (%s) score=%.3f (%lums)\n",
-                        m.slotIndex, slotCopy.name, m.score, (unsigned long)lastBioLatencyMs);
-          xacMinhVaMoKhoa("face_match", "face", slotCopy, m.score);
+                        m.slotIndex, slotInfo.name, m.score, (unsigned long)lastBioLatencyMs);
+          xacMinhVaMoKhoa("face_match", "face", slotInfo, m.score);
           break;
         } else {
           Serial.printf("[FACE] Nguoi la (bestScore=%.3f < %.2f)\n", m.score, NGUONG_KHUON_MAT);
@@ -2307,7 +2344,7 @@ void loop() {
         datFlash(FLASH_DUTY);
 
         bool palmExtracted = bioEngine.extractPalmVector(anhRgb, CAM_W, CAM_H, false,
-                                                         vec, dim, qual, err, sizeof(err));
+                                                         loopVecBuf, dim, qual, err, sizeof(err));
         datFlash(0);
         lockMutex();
         palmScanning = false;
@@ -2317,13 +2354,13 @@ void loop() {
         if (palmExtracted) {
           lastBioLatencyMs = millis() - t0;
           BioMatchResult m{};
-          bioStore.match(BIO_PALM, vec, dim, NGUONG_BAN_TAY, m);
+          bioStore.match(BIO_PALM, loopVecBuf, dim, NGUONG_BAN_TAY, m);
           if (m.matched && m.slotIndex >= 0) {
-            BioSlot slotCopy{};
-            bioStore.getSlotCopy(m.slotIndex, slotCopy);
+            BioSlotInfo slotInfo{};
+            bioStore.getSlotInfo(m.slotIndex, slotInfo);
             Serial.printf("[PALM] Khop Slot %d (%s) score=%.3f (%lums)\n",
-                          m.slotIndex, slotCopy.name, m.score, (unsigned long)lastBioLatencyMs);
-            xacMinhVaMoKhoa("palm_match", "palm", slotCopy, m.score);
+                          m.slotIndex, slotInfo.name, m.score, (unsigned long)lastBioLatencyMs);
+            xacMinhVaMoKhoa("palm_match", "palm", slotInfo, m.score);
             break;
           } else {
             Serial.printf("[PALM] Khong khop (bestScore=%.3f < %.2f)\n", m.score, NGUONG_BAN_TAY);

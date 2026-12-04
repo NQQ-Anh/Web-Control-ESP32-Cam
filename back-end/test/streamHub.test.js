@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
+const { Duplex } = require('node:stream');
 const streamHub = require('../src/utils/streamHub');
 
 const createMockViewer = (backlogBytes = 0) => {
@@ -88,5 +90,55 @@ test('streamHub capture request resolves on completeCapture and rejects on failu
         error_message: 'Không thấy khuôn mặt'
     });
     await assert.rejects(() => failPromise, { statusCode: 422, message: 'Không thấy khuôn mặt' });
+    streamHub.resetStreamHub();
+});
+
+test('Node ServerResponse MJPEG viewer stays active after IncomingMessage closes until response closes', async () => {
+    streamHub.resetStreamHub();
+    const deviceId = 'dev-http-stream-1';
+
+    const chunks = [];
+    const socket = new Duplex({
+        read() {},
+        write(chunk, _encoding, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+        }
+    });
+    socket.remoteAddress = '127.0.0.1';
+
+    const req = new http.IncomingMessage(socket);
+    req.method = 'GET';
+    req.url = '/stream';
+    const res = new http.ServerResponse(req);
+    res.assignSocket(socket);
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+    res.flushHeaders();
+    res.write('\r\n');
+
+    streamHub.addViewer(deviceId, res);
+    const cleanup = () => streamHub.removeViewer(deviceId, res);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+
+    // Mô phỏng hành vi Node >= 16: req đóng ngay sau khi đọc xong GET header
+    req.push(null);
+    req.emit('close');
+    assert.equal(streamHub.isStreamActive(deviceId), true);
+
+    const fakeJpeg = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]);
+    const pub = streamHub.publishFrame(deviceId, fakeJpeg);
+    assert.equal(pub.stream_active, true);
+    assert.equal(pub.viewer_count, 1);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    const written = Buffer.concat(chunks).toString('latin1');
+    assert.ok(written.includes('Content-Type: image/jpeg'));
+
+    // Đóng response khi client rời trang -> tự động tắt stream và giải phóng viewer
+    res.emit('close');
+    assert.equal(streamHub.isStreamActive(deviceId), false);
     streamHub.resetStreamHub();
 });
