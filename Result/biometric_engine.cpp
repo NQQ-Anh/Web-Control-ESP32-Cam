@@ -99,21 +99,16 @@ bool BiometricEngine::isEspDlFaceS8Available() const {
 #endif
 }
 
-static void *allocDramOrPsram(size_t bytes) {
-  void *ptr = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  return ptr ? ptr : ps_malloc(bytes);
-}
-
 bool BiometricEngine::init() {
   if (initialized_) return true;
 
-  // Dat cac mang tinh toan nong (patch64/norm64/Gabor kernel ~24 KB) trong Internal DRAM de tang toc Gabor ~4x
-  patch64_   = (uint8_t *)allocDramOrPsram(BIO_PATCH_SIDE * BIO_PATCH_SIDE);
-  norm64_    = (float *)allocDramOrPsram(sizeof(float) * BIO_PATCH_SIDE * BIO_PATCH_SIDE);
+  // Cap phat bo dem sinh trac hoc trong PSRAM de danh toan bo Internal DRAM cho WiFi/mbedTLS
+  patch64_   = (uint8_t *)ps_malloc(BIO_PATCH_SIDE * BIO_PATCH_SIDE);
+  norm64_    = (float *)ps_malloc(sizeof(float) * BIO_PATCH_SIDE * BIO_PATCH_SIDE);
   intSum_    = (int32_t *)ps_malloc(sizeof(int32_t) * (BIO_PATCH_SIDE + 1) * (BIO_PATCH_SIDE + 1));
   intSumSq_  = (uint32_t *)ps_malloc(sizeof(uint32_t) * (BIO_PATCH_SIDE + 1) * (BIO_PATCH_SIDE + 1));
-  gaborReal_ = (float *)allocDramOrPsram(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
-  gaborImag_ = (float *)allocDramOrPsram(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
+  gaborReal_ = (float *)ps_malloc(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
+  gaborImag_ = (float *)ps_malloc(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
   rgb565_    = (uint16_t *)ps_malloc(sizeof(uint16_t) * 320 * 240);
 
   if (!patch64_ || !norm64_ || !intSum_ || !intSumSq_ || !gaborReal_ || !gaborImag_ || !rgb565_) {

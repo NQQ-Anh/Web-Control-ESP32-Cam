@@ -107,13 +107,11 @@ static PendingAccessReport pendingReport;
 
 // Streaming & chup mau tu xa
 static bool remoteStreamActive = false;
-static constexpr size_t STREAM_UPLOAD_DRAM_CAP = 16 * 1024;
 static uint8_t *streamJpegBuf = nullptr;
 static uint8_t *streamUploadBuf = nullptr;
 static size_t streamJpegLen = 0;
 static uint32_t lastStreamFrameUploadMs = 0;
 static uint32_t s_lastTlsOkMs = 0;
-static bool s_tlsLastUsedForStream = false;
 static uint32_t lastStreamCmdSeq = 0;
 static bool hasStreamCmdSeq = false;
 static bool streamNeedsCommandPoll = false;
@@ -543,15 +541,14 @@ static WiFiClientSecure *s_tlsClient = nullptr;
 static void resetTlsClient() {
   if (s_tlsClient) s_tlsClient->stop();
   s_lastTlsOkMs = 0;
-  s_tlsLastUsedForStream = false;
 }
 
-static WiFiClientSecure *ensureTlsClient(uint32_t ioTimeoutSec = 4) {
+static WiFiClientSecure *ensureTlsClient(uint32_t ioTimeoutSec = 5) {
   if (!s_tlsClient) {
     s_tlsClient = new WiFiClientSecure();
     if (!s_tlsClient) return nullptr;
     s_tlsClient->setCACert(ROOT_CA_CERT);
-    s_tlsClient->setHandshakeTimeout(8);
+    s_tlsClient->setHandshakeTimeout(12);
   }
   uint32_t boundedSec = ioTimeoutSec;
   if (boundedSec < 2) boundedSec = 2;
@@ -576,11 +573,11 @@ static Reply apiRequest(const char *method, const String &path,
   url += path;
 
   uint32_t ioSec = (timeoutMs + 999) / 1000;
-  if (ioSec < 4) ioSec = 4;
+  if (ioSec < 5) ioSec = 5;
 
   if (forceFreshTls ||
       (s_tlsClient && s_tlsClient->connected() &&
-       (s_tlsLastUsedForStream || (uint32_t)(millis() - s_lastTlsOkMs) > 8000 || s_tlsClient->available() > 0))) {
+       ((uint32_t)(millis() - s_lastTlsOkMs) > 15000 || s_tlsClient->available() > 0))) {
     resetTlsClient();
   }
 
@@ -622,7 +619,6 @@ static Reply apiRequest(const char *method, const String &path,
       reply.body = http.getString();
       http.end();
       s_lastTlsOkMs = millis();
-      s_tlsLastUsedForStream = false;
       if (forceFreshTls) resetTlsClient();
       break;
     }
@@ -635,7 +631,9 @@ static Reply apiRequest(const char *method, const String &path,
       Serial.printf("[HTTPS] Keep-alive stale (%d), retrying fresh TLS...\n", reply.status);
       continue;
     }
-    Serial.printf("[HTTPS] %s (%d)\n", error, reply.status);
+    Serial.printf("[HTTPS] %s (%d) InternalFree=%u\n",
+                  error, reply.status,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     break;
   }
 
@@ -657,12 +655,12 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
   url += path;
 
   if (s_tlsClient && s_tlsClient->connected() &&
-      ((uint32_t)(millis() - s_lastTlsOkMs) > 8000 || s_tlsClient->available() > 0)) {
+      ((uint32_t)(millis() - s_lastTlsOkMs) > 15000 || s_tlsClient->available() > 0)) {
     resetTlsClient();
   }
 
   for (int attempt = 0; attempt < 2; attempt++) {
-    WiFiClientSecure *tls = ensureTlsClient(3);
+    WiFiClientSecure *tls = ensureTlsClient(5);
     if (!tls) return reply;
     const bool wasConnected = tls->connected();
 
@@ -672,7 +670,7 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
       resetTlsClient();
       continue;
     }
-    http.setTimeout(3000);
+    http.setTimeout(5000);
     String authHdr = "Bearer ";
     authHdr += accessToken;
     http.addHeader("Authorization", authHdr);
@@ -684,7 +682,6 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
       reply.body = http.getString();
       http.end();
       s_lastTlsOkMs = millis();
-      s_tlsLastUsedForStream = true;
       break;
     }
     char error[96] = {0};
@@ -693,7 +690,11 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
     resetTlsClient();
     // Neu socket keep-alive cu vua het han, thu ket noi lai ngay 1 lan
     if (attempt == 0 && wasConnected) continue;
-    if (*error) Serial.printf("[STREAM-HTTPS] %s (%d)\n", error, reply.status);
+    if (*error) {
+      Serial.printf("[STREAM-HTTPS] %s (%d) InternalFree=%u\n",
+                    error, reply.status,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     break;
   }
   if (reply.status == 401) {
@@ -785,27 +786,28 @@ static bool uploadDirtyOfflineSlot(int slotIndex) {
     return true;
   }
 
-  DynamicJsonDocument doc(32768);
-  if (s->userId[0] && isValidUuid(s->userId)) doc["user_id"] = s->userId;
-  if (s->name[0]) doc["full_name"] = s->name;
-
-  JsonArray faces = doc.createNestedArray("face_vectors_b64");
-  for (uint8_t i = 0; i < s->faceCount; i++) {
-    String b64 = bioEncodeFloat32Base64(s->faceSamples[i], s->faceDim);
-    if (b64.length()) faces.add(b64);
-  }
-  JsonArray palms = doc.createNestedArray("palm_vectors_b64");
-  for (uint8_t i = 0; i < s->palmCount; i++) {
-    String b64 = bioEncodeFloat32Base64(s->palmSamples[i], s->palmDim);
-    if (b64.length()) palms.add(b64);
-  }
-
   String fallbackName(s->name);
+  String json;
+  {
+    DynamicJsonDocument doc(32768);
+    if (s->userId[0] && isValidUuid(s->userId)) doc["user_id"] = s->userId;
+    if (s->name[0]) doc["full_name"] = s->name;
+
+    JsonArray faces = doc.createNestedArray("face_vectors_b64");
+    for (uint8_t i = 0; i < s->faceCount; i++) {
+      String b64 = bioEncodeFloat32Base64(s->faceSamples[i], s->faceDim);
+      if (b64.length()) faces.add(b64);
+    }
+    JsonArray palms = doc.createNestedArray("palm_vectors_b64");
+    for (uint8_t i = 0; i < s->palmCount; i++) {
+      String b64 = bioEncodeFloat32Base64(s->palmSamples[i], s->palmDim);
+      if (b64.length()) palms.add(b64);
+    }
+    serializeJson(doc, json);
+  }
   free(s);
   s = nullptr;
 
-  String json;
-  serializeJson(doc, json);
   Reply reply = apiRequest("POST", "/device/biometrics/slots/" + String(slotIndex), json, true, true);
   if (reply.status != 200) {
     Serial.printf("[SYNC-BIO] Day slot %d len server that bai HTTP %d\n", slotIndex, reply.status);
@@ -1201,24 +1203,25 @@ static void sendCaptureResultOnline() {
     return;
   }
 
-  DynamicJsonDocument doc(4096);
-  doc["ok"] = res->ok;
-  doc["modality"] = (res->modality == BIO_PALM) ? "palm" : "face";
-  if (res->ok) {
-    doc["dim"] = res->dim;
-    doc["quality"] = res->quality;
-    doc["vector_b64"] = bioEncodeFloat32Base64(res->vector, res->dim);
-  } else {
-    doc["error_message"] = res->errorMsg[0] ? res->errorMsg : "Khong thu duoc mau hop le";
-  }
-
   String reqId(res->requestId);
   bool resOk = res->ok;
+  String json;
+  {
+    DynamicJsonDocument doc(4096);
+    doc["ok"] = res->ok;
+    doc["modality"] = (res->modality == BIO_PALM) ? "palm" : "face";
+    if (res->ok) {
+      doc["dim"] = res->dim;
+      doc["quality"] = res->quality;
+      doc["vector_b64"] = bioEncodeFloat32Base64(res->vector, res->dim);
+    } else {
+      doc["error_message"] = res->errorMsg[0] ? res->errorMsg : "Khong thu duoc mau hop le";
+    }
+    serializeJson(doc, json);
+  }
   free(res);
   res = nullptr;
 
-  String json;
-  serializeJson(doc, json);
   String capPath = String("/device/capture/") + reqId + "/result";
   uint32_t sendT0 = millis();
   // Luon dung TLS sach cho ket qua chup mau de khong bi dinh socket keep-alive cua stream
@@ -1236,36 +1239,24 @@ static void sendCaptureResultOnline() {
 }
 
 static void uploadStreamFrameIfDue() {
-  if (!remoteStreamActive || !streamJpegBuf) return;
+  if (!remoteStreamActive || !streamJpegBuf || !streamUploadBuf) return;
   uint32_t now = millis();
   if ((uint32_t)(now - lastStreamFrameUploadMs) < STREAM_FRAME_INTERVAL_MS) return;
 
-  uint8_t *localCopy = nullptr;
-  bool shouldFreeCopy = false;
   size_t copyLen = 0;
 
   if (streamMutex && xSemaphoreTake(streamMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     if (streamJpegLen > 0 && streamJpegLen <= MAX_STREAM_JPEG_BYTES) {
-      if (streamUploadBuf && streamJpegLen <= STREAM_UPLOAD_DRAM_CAP) {
-        localCopy = streamUploadBuf;
-      } else {
-        localCopy = (uint8_t *)ps_malloc(streamJpegLen);
-        if (!localCopy) localCopy = (uint8_t *)malloc(streamJpegLen);
-        shouldFreeCopy = (localCopy != nullptr);
-      }
-      if (localCopy) {
-        memcpy(localCopy, streamJpegBuf, streamJpegLen);
-        copyLen = streamJpegLen;
-        streamJpegLen = 0;
-      }
+      memcpy(streamUploadBuf, streamJpegBuf, streamJpegLen);
+      copyLen = streamJpegLen;
+      streamJpegLen = 0;
     }
     xSemaphoreGive(streamMutex);
   }
 
-  if (localCopy && copyLen > 0) {
+  if (copyLen > 0) {
     lastStreamFrameUploadMs = millis();
-    Reply reply = apiPostBinary("/device/stream/frame", localCopy, copyLen, "image/jpeg");
-    if (shouldFreeCopy) free(localCopy);
+    Reply reply = apiPostBinary("/device/stream/frame", streamUploadBuf, copyLen, "image/jpeg");
     if (reply.status != 200) {
       Serial.printf("[STREAM] Upload frame HTTP %d\n", reply.status);
     } else {
@@ -1288,8 +1279,6 @@ static void uploadStreamFrameIfDue() {
         unlockMutex();
       }
     }
-  } else if (shouldFreeCopy && localCopy) {
-    free(localCopy);
   }
 }
 
@@ -2194,8 +2183,7 @@ void setup() {
   refGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   prevGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   streamJpegBuf = (uint8_t *)ps_malloc(MAX_STREAM_JPEG_BYTES);
-  streamUploadBuf = (uint8_t *)heap_caps_malloc(STREAM_UPLOAD_DRAM_CAP, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!streamUploadBuf) streamUploadBuf = (uint8_t *)ps_malloc(STREAM_UPLOAD_DRAM_CAP);
+  streamUploadBuf = (uint8_t *)ps_malloc(MAX_STREAM_JPEG_BYTES);
   loopVecBuf = (float *)ps_malloc(sizeof(float) * MAX_FACE_VEC_DIM);
   loopCapTmp = (RemoteCaptureResult *)ps_malloc(sizeof(RemoteCaptureResult));
   if (!anhRgb || !gray160x120 || !refGray160x120 || !prevGray160x120 || !streamJpegBuf ||
@@ -2213,7 +2201,7 @@ void setup() {
   if (!configurationReady) {
     Serial.println("[CONFIG] Cau hinh Wi-Fi/API/DEVICE chua hop le -> chi chay che do cuc bo.");
   } else {
-    xTaskCreatePinnedToCore(networkTask, "net_task", 16 * 1024, nullptr, 2, &networkTaskHandle, 0);
+    xTaskCreatePinnedToCore(networkTask, "net_task", 12 * 1024, nullptr, 2, &networkTaskHandle, 0);
   }
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3

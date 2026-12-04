@@ -4,8 +4,8 @@
 // =============================================================================
 // 1. CAU HINH WI-FI & BACKEND (GIU NGUYEN TU Firmware.ino)
 // =============================================================================
-static const char WIFI_SSID[] = "Top1tg";
-static const char WIFI_PASSWORD[] = "87654321";
+static const char WIFI_SSID[] = "Canopy Studyspace T1_5G";
+static const char WIFI_PASSWORD[] = "maidennhe";
 
 // Co /api o cuoi, vi du: https://api.example.com/api
 static const char API_BASE_URL[] = "https://web-control-esp32-cam.onrender.com/api";
