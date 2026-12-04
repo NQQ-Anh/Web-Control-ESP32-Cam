@@ -6,8 +6,9 @@ const { notifyDeviceCommand } = require('./commandBus');
 const MAX_VIEWERS_PER_DEVICE = 2;
 const MAX_FRAME_BYTES = 64 * 1024;
 const STREAM_IDLE_MS = 90_000;
-const LAST_FRAME_REPLAY_MS = 3_000;
+const LAST_FRAME_REPLAY_MS = 10_000;
 const MAX_WRITABLE_BACKLOG_BYTES = 128 * 1024;
+const DEFAULT_LEASE_TTL_MS = 15_000;
 
 let fallbackStreamSecret = null;
 const devicesState = new Map();
@@ -23,15 +24,47 @@ const streamSecret = () => {
 const getOrCreateDeviceState = (deviceId) => {
     let state = devicesState.get(deviceId);
     if (!state) {
-        state = { viewers: new Set(), lastFrame: null, lastFrameAt: 0, idleTimer: null };
+        state = {
+            viewers: new Set(),
+            leases: new Map(),
+            frameWaiters: new Set(),
+            frameSeq: 0,
+            lastFrame: null,
+            lastFrameAt: 0,
+            idleTimer: null
+        };
         devicesState.set(deviceId, state);
     }
     return state;
 };
 
+const pruneExpiredLeases = (state, now = Date.now()) => {
+    for (const [vid, expiresAt] of state.leases.entries()) {
+        if (expiresAt <= now) state.leases.delete(vid);
+    }
+};
+
+const activeViewerCount = (state, now = Date.now()) => {
+    pruneExpiredLeases(state, now);
+    return state.viewers.size + state.leases.size;
+};
+
+const clearDeviceIfIdle = (deviceId, state) => {
+    if (activeViewerCount(state) > 0) return false;
+    if (state.idleTimer) clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    state.lastFrame = null;
+    state.lastFrameAt = 0;
+    const waiters = Array.from(state.frameWaiters);
+    state.frameWaiters.clear();
+    devicesState.delete(deviceId);
+    for (const notify of waiters) notify(null);
+    return true;
+};
+
 const scheduleIdleCleanup = (deviceId, state) => {
     if (state.idleTimer) clearTimeout(state.idleTimer);
-    if (state.viewers.size === 0) {
+    if (activeViewerCount(state) === 0) {
         state.idleTimer = null;
         return;
     }
@@ -46,17 +79,22 @@ const scheduleIdleCleanup = (deviceId, state) => {
             }
         }
         latest.viewers.clear();
+        latest.leases.clear();
         latest.lastFrame = null;
         latest.lastFrameAt = 0;
         latest.idleTimer = null;
+        const waiters = Array.from(latest.frameWaiters);
+        latest.frameWaiters.clear();
         devicesState.delete(deviceId);
+        for (const notify of waiters) notify(null);
     }, STREAM_IDLE_MS);
     if (typeof state.idleTimer.unref === 'function') state.idleTimer.unref();
 };
 
 const createStreamToken = (deviceId, userId) => {
+    const viewerId = crypto.randomUUID();
     const token = jwt.sign(
-        { type: 'stream', uid: userId || null },
+        { type: 'stream', uid: userId || null, vid: viewerId },
         streamSecret(),
         {
             subject: deviceId,
@@ -65,7 +103,7 @@ const createStreamToken = (deviceId, userId) => {
             expiresIn: '5m'
         }
     );
-    return { token, expires_in: 300 };
+    return { token, expires_in: 300, viewer_id: viewerId };
 };
 
 const verifyStreamToken = (token, deviceId) => {
@@ -87,19 +125,25 @@ const verifyStreamToken = (token, deviceId) => {
     return claims;
 };
 
+const buildMjpegChunk = (buffer) => {
+    const header = Buffer.from(
+        `Content-Type: image/jpeg\r\nContent-Length: ${buffer.length}\r\n\r\n`,
+        'latin1'
+    );
+    const footer = Buffer.from('\r\n--frame\r\n', 'latin1');
+    return Buffer.concat([header, buffer, footer]);
+};
+
 const writeMjpegFrame = (res, buffer) => {
-    const header = `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${buffer.length}\r\n\r\n`;
-    res.write(header);
-    res.write(buffer);
-    res.write('\r\n');
+    res.write(buildMjpegChunk(buffer));
 };
 
 const addViewer = (deviceId, res) => {
     const state = getOrCreateDeviceState(deviceId);
-    if (state.viewers.size >= MAX_VIEWERS_PER_DEVICE) {
+    const prevCount = activeViewerCount(state);
+    if (prevCount >= MAX_VIEWERS_PER_DEVICE) {
         throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
     }
-    const prevCount = state.viewers.size;
     state.viewers.add(res);
     scheduleIdleCleanup(deviceId, state);
 
@@ -116,23 +160,81 @@ const addViewer = (deviceId, res) => {
             // Viewer closed immediately.
         }
     }
-    return state.viewers.size;
+    return activeViewerCount(state);
 };
 
 const removeViewer = (deviceId, res) => {
     const state = devicesState.get(deviceId);
     if (!state) return 0;
     state.viewers.delete(res);
-    if (state.viewers.size === 0) {
-        if (state.idleTimer) clearTimeout(state.idleTimer);
-        state.idleTimer = null;
-        state.lastFrame = null;
-        state.lastFrameAt = 0;
-        devicesState.delete(deviceId);
-        return 0;
-    }
+    if (clearDeviceIfIdle(deviceId, state)) return 0;
     scheduleIdleCleanup(deviceId, state);
-    return state.viewers.size;
+    return activeViewerCount(state);
+};
+
+const touchViewerLease = (deviceId, viewerId, ttlMs = DEFAULT_LEASE_TTL_MS) => {
+    const id = String(viewerId || 'default');
+    const state = getOrCreateDeviceState(deviceId);
+    const now = Date.now();
+    const prevCount = activeViewerCount(state, now);
+    const alreadyActive = state.leases.has(id);
+
+    if (!alreadyActive && prevCount >= MAX_VIEWERS_PER_DEVICE) {
+        throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
+    }
+
+    state.leases.set(id, now + Math.max(2_000, Number(ttlMs) || DEFAULT_LEASE_TTL_MS));
+    scheduleIdleCleanup(deviceId, state);
+
+    if (prevCount === 0) {
+        notifyDeviceCommand(deviceId);
+    }
+    return activeViewerCount(state, now);
+};
+
+const releaseViewerLease = (deviceId, viewerId) => {
+    const state = devicesState.get(deviceId);
+    if (!state) return 0;
+    state.leases.delete(String(viewerId || 'default'));
+    if (clearDeviceIfIdle(deviceId, state)) return 0;
+    scheduleIdleCleanup(deviceId, state);
+    return activeViewerCount(state);
+};
+
+const waitForNextFrame = (deviceId, { viewerId, afterSeq = 0, waitMs = 8_000, signal } = {}) => {
+    touchViewerLease(deviceId, viewerId);
+    const state = getOrCreateDeviceState(deviceId);
+    const since = Math.max(0, Number(afterSeq) || 0);
+
+    if (state.lastFrame && state.frameSeq > since && Date.now() - state.lastFrameAt <= LAST_FRAME_REPLAY_MS) {
+        return Promise.resolve({ buffer: state.lastFrame, seq: state.frameSeq });
+    }
+
+    const boundedWait = Math.min(10_000, Math.max(0, Number(waitMs) || 0));
+    if (boundedWait === 0 || signal?.aborted) {
+        return Promise.resolve(null);
+    }
+
+    return new Promise((resolve) => {
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            state.frameWaiters.delete(entry);
+        };
+
+        const finish = (frame) => {
+            cleanup();
+            resolve(frame);
+        };
+
+        const onAbort = () => finish(null);
+        const timer = setTimeout(() => finish(null), boundedWait);
+        if (typeof timer.unref === 'function') timer.unref();
+        const entry = (frame) => finish(frame);
+
+        state.frameWaiters.add(entry);
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
 };
 
 const publishFrame = (deviceId, buffer) => {
@@ -147,13 +249,22 @@ const publishFrame = (deviceId, buffer) => {
     }
 
     const state = devicesState.get(deviceId);
-    if (!state || state.viewers.size === 0) {
+    if (!state || activeViewerCount(state) === 0) {
+        if (state) clearDeviceIfIdle(deviceId, state);
         return { stream_active: false, viewer_count: 0 };
     }
 
+    state.frameSeq += 1;
     state.lastFrame = buffer;
     state.lastFrameAt = Date.now();
     scheduleIdleCleanup(deviceId, state);
+
+    const framePayload = { buffer, seq: state.frameSeq };
+    if (state.frameWaiters.size > 0) {
+        const waiters = Array.from(state.frameWaiters);
+        state.frameWaiters.clear();
+        for (const notify of waiters) notify(framePayload);
+    }
 
     for (const res of Array.from(state.viewers)) {
         if (res.writableEnded || res.destroyed) {
@@ -170,21 +281,26 @@ const publishFrame = (deviceId, buffer) => {
         }
     }
 
-    if (state.viewers.size === 0) {
-        removeViewer(deviceId, null);
+    const count = activeViewerCount(state);
+    if (count === 0) {
+        clearDeviceIfIdle(deviceId, state);
         return { stream_active: false, viewer_count: 0 };
     }
-    return { stream_active: true, viewer_count: state.viewers.size };
+    return { stream_active: true, viewer_count: count };
 };
 
 const isStreamActive = (deviceId) => {
     const state = devicesState.get(deviceId);
-    return Boolean(state && state.viewers.size > 0);
+    if (!state) return false;
+    return activeViewerCount(state) > 0;
 };
 
-const isStreamFull = (deviceId) => {
+const isStreamFull = (deviceId, viewerId = null) => {
     const state = devicesState.get(deviceId);
-    return Boolean(state && state.viewers.size >= MAX_VIEWERS_PER_DEVICE);
+    if (!state) return false;
+    const count = activeViewerCount(state);
+    if (viewerId && state.leases.has(String(viewerId))) return false;
+    return count >= MAX_VIEWERS_PER_DEVICE;
 };
 
 const requestCapture = (deviceId, { modality, slotIndex = null, timeoutMs = 15_000 } = {}) => {
@@ -257,6 +373,8 @@ const resetStreamHub = () => {
     for (const [, state] of devicesState.entries()) {
         if (state.idleTimer) clearTimeout(state.idleTimer);
         state.viewers.clear();
+        state.leases.clear();
+        state.frameWaiters.clear();
         state.lastFrame = null;
     }
     devicesState.clear();
@@ -273,6 +391,9 @@ module.exports = {
     verifyStreamToken,
     addViewer,
     removeViewer,
+    touchViewerLease,
+    releaseViewerLease,
+    waitForNextFrame,
     publishFrame,
     isStreamActive,
     isStreamFull,

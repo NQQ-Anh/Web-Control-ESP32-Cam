@@ -5,8 +5,10 @@ const authorize = require('../middlewares/role.middleware');
 const { asyncHandler } = require('../utils/http');
 const controller = require('../controllers/devices.controller');
 
-// MJPEG stream dùng token query ngắn hạn vì thẻ <img> không gửi header Authorization.
+// MJPEG stream và long-poll JPEG frame dùng token query ngắn hạn vì thẻ <img>/keepalive không cần JWT Supabase trên URL.
 router.get('/:id/stream', asyncHandler(controller.stream));
+router.get('/:id/stream/frame', asyncHandler(controller.streamFrame));
+router.post('/:id/stream/stop', asyncHandler(controller.stopStream));
 
 router.use(authenticate);
 router.get('/', asyncHandler(controller.list));

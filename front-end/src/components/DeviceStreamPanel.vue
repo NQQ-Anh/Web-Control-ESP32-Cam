@@ -17,7 +17,12 @@ const firstFrameLoaded = ref(false)
 const error = ref('')
 const imgSrc = ref('')
 const localOverlay = ref(props.overlayMode)
+
 let refreshTokenTimer = null
+let streamToken = ''
+let activeSessionId = 0
+let abortController = null
+let currentObjectUrl = ''
 
 watch(() => props.overlayMode, (next) => {
   localOverlay.value = next
@@ -25,40 +30,158 @@ watch(() => props.overlayMode, (next) => {
 
 const effectiveOverlay = computed(() => props.overlayMode !== 'none' ? props.overlayMode : localOverlay.value)
 
+const revokeCurrentObjectUrl = () => {
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl)
+    currentObjectUrl = ''
+  }
+}
+
+const apiBaseUrl = () => (api.defaults.baseURL || '/api').replace(/\/$/, '')
+
+const fetchStreamToken = async () => {
+  const { data } = await api.post(`/devices/${props.deviceId}/stream-token`)
+  const token = data.data?.token
+  if (!token) throw new Error('Không nhận được token stream')
+  streamToken = token
+
+  if (refreshTokenTimer) window.clearTimeout(refreshTokenTimer)
+  const expiresInMs = Math.max(60_000, ((data.data?.expires_in || 300) - 30) * 1000)
+  const sessionAtIssue = activeSessionId
+  refreshTokenTimer = window.setTimeout(async () => {
+    if (!streaming.value || activeSessionId !== sessionAtIssue) return
+    try {
+      await fetchStreamToken()
+    } catch {
+      // Token refresh will retry inside loop if a 401 occurs.
+    }
+  }, expiresInMs)
+
+  return token
+}
+
 const stopStream = () => {
+  activeSessionId += 1
   if (refreshTokenTimer) {
     window.clearTimeout(refreshTokenTimer)
     refreshTokenTimer = null
   }
+  if (abortController) {
+    abortController.abort()
+    abortController = null
+  }
+
+  const tokenToRelease = streamToken
+  const devId = props.deviceId
+  streamToken = ''
   streaming.value = false
   connecting.value = false
   firstFrameLoaded.value = false
   imgSrc.value = ''
+  revokeCurrentObjectUrl()
+
+  if (tokenToRelease && devId) {
+    fetch(`${apiBaseUrl()}/devices/${devId}/stream/stop?token=${encodeURIComponent(tokenToRelease)}`, {
+      method: 'POST',
+      keepalive: true,
+    }).catch(() => {})
+  }
+}
+
+const pumpFrames = async (sessionId) => {
+  let seq = 0
+  let consecutiveErrors = 0
+  let refreshedOn401 = false
+
+  while (streaming.value && activeSessionId === sessionId) {
+    abortController = new AbortController()
+    const url = `${apiBaseUrl()}/devices/${props.deviceId}/stream/frame?token=${encodeURIComponent(streamToken)}&after_seq=${seq}&wait_ms=8000`
+    try {
+      const response = await fetch(url, {
+        cache: 'no-store',
+        signal: abortController.signal,
+      })
+
+      if (!streaming.value || activeSessionId !== sessionId) break
+
+      if (response.status === 204) {
+        consecutiveErrors = 0
+        continue
+      }
+
+      if (response.status === 401 && !refreshedOn401) {
+        refreshedOn401 = true
+        await fetchStreamToken()
+        continue
+      }
+
+      if ([401, 403, 404, 409, 429].includes(response.status)) {
+        let srvMessage = ''
+        try {
+          const payload = await response.json()
+          srvMessage = payload?.message || ''
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        error.value = srvMessage || 'Không thể duy trì luồng camera từ thiết bị.'
+        stopStream()
+        break
+      }
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`)
+      }
+
+      const headerSeq = Number(response.headers.get('X-Frame-Seq'))
+      const blob = await response.blob()
+      if (!streaming.value || activeSessionId !== sessionId) break
+
+      if (blob.size > 0) {
+        const nextUrl = URL.createObjectURL(blob)
+        const prevUrl = currentObjectUrl
+        currentObjectUrl = nextUrl
+        imgSrc.value = nextUrl
+        firstFrameLoaded.value = true
+        if (prevUrl) window.setTimeout(() => URL.revokeObjectURL(prevUrl), 80)
+      }
+
+      seq = Number.isFinite(headerSeq) && headerSeq > seq ? headerSeq : seq + 1
+      consecutiveErrors = 0
+      refreshedOn401 = false
+      error.value = ''
+    } catch (fetchErr) {
+      if (fetchErr?.name === 'AbortError' || !streaming.value || activeSessionId !== sessionId) {
+        break
+      }
+      consecutiveErrors += 1
+      if (consecutiveErrors >= 4) {
+        error.value = 'Mất luồng hình ảnh từ ESP32-CAM. Kiểm tra thiết bị đang trực tuyến và thử lại.'
+        stopStream()
+        break
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 400))
+    }
+  }
 }
 
 const startStream = async () => {
   if (!props.deviceId) return
+  stopStream()
   error.value = ''
   connecting.value = true
   firstFrameLoaded.value = false
-  try {
-    const { data } = await api.post(`/devices/${props.deviceId}/stream-token`)
-    const token = data.data?.token
-    if (!token) throw new Error('Không nhận được token stream')
-    const base = (api.defaults.baseURL || '/api').replace(/\/$/, '')
-    imgSrc.value = `${base}/devices/${props.deviceId}/stream?token=${encodeURIComponent(token)}&t=${Date.now()}`
-    streaming.value = true
+  const sessionId = activeSessionId + 1
+  activeSessionId = sessionId
 
-    if (refreshTokenTimer) window.clearTimeout(refreshTokenTimer)
-    const expiresInMs = Math.max(60_000, ((data.data?.expires_in || 300) - 30) * 1000)
-    refreshTokenTimer = window.setTimeout(() => {
-      if (streaming.value) startStream()
-    }, expiresInMs)
+  try {
+    await fetchStreamToken()
+    if (activeSessionId !== sessionId) return
+    streaming.value = true
+    connecting.value = false
+    pumpFrames(sessionId)
   } catch (requestError) {
     error.value = apiMessage(requestError, 'Không thể khởi tạo xem trực tiếp')
     stopStream()
-  } finally {
-    connecting.value = false
   }
 }
 
@@ -69,9 +192,8 @@ const handleImageLoad = () => {
 }
 
 const handleImageError = () => {
-  if (!streaming.value) return
-  error.value = 'Mất luồng hình ảnh từ ESP32-CAM. Kiểm tra thiết bị đang trực tuyến và thử lại.'
-  stopStream()
+  if (!streaming.value || !imgSrc.value) return
+  firstFrameLoaded.value = false
 }
 
 watch(() => props.deviceId, () => {
@@ -101,7 +223,7 @@ onBeforeUnmount(stopStream)
           class="stream-dot"
           :class="streaming ? 'is-live' : ''"
         />
-        <span>{{ streaming ? 'Đang phát trực tiếp (QVGA MJPEG)' : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
+        <span>{{ streaming ? 'Đang phát trực tiếp (QVGA JPEG)' : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
       </div>
       <div class="stream-controls">
         <div
@@ -176,7 +298,7 @@ onBeforeUnmount(stopStream)
       >
         <ProgressSpinner style="width: 28px; height: 28px" />
         <strong>Đang chờ khung hình từ ESP32-CAM...</strong>
-        <small>Đang đánh thức luồng camera qua HTTPS.</small>
+        <small>Đang đồng bộ khung ảnh trực tiếp qua HTTPS.</small>
       </div>
       <div
         v-if="!streaming"

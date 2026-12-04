@@ -95,14 +95,16 @@ const stream = async (req, res) => {
         throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
     }
 
+    req.socket?.setNoDelay?.(true);
     res.status(200);
     res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Content-Encoding', 'identity');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
-    res.write('\r\n');
+    res.write('--frame\r\n');
 
     streamHub.addViewer(deviceId, res);
 
@@ -123,6 +125,60 @@ const stream = async (req, res) => {
     // Chỉ lắng nghe res ('close'/'error'); trên Node >= 16 req 'close' nổ ngay khi đọc xong GET header.
     res.on('close', cleanup);
     res.on('error', cleanup);
+};
+
+const streamFrame = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const claims = streamHub.verifyStreamToken(req.query.token, deviceId);
+    const viewerId = claims.vid || claims.uid || 'default';
+
+    let afterSeq = 0;
+    if (req.query.after_seq !== undefined) {
+        const parsed = Number(req.query.after_seq);
+        if (!Number.isFinite(parsed) || parsed < 0) throw createHttpError(400, 'after_seq không hợp lệ');
+        afterSeq = Math.floor(parsed);
+    }
+
+    let waitMs = 8_000;
+    if (req.query.wait_ms !== undefined) {
+        const parsed = Number(req.query.wait_ms);
+        if (!Number.isFinite(parsed) || parsed < 0) throw createHttpError(400, 'wait_ms không hợp lệ');
+        waitMs = Math.min(10_000, Math.floor(parsed));
+    }
+
+    const abortController = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+        const frame = await streamHub.waitForNextFrame(deviceId, {
+            viewerId,
+            afterSeq,
+            waitMs,
+            signal: abortController.signal
+        });
+        if (res.writableEnded || res.destroyed) return undefined;
+        if (!frame) return res.status(204).end();
+
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Content-Length', String(frame.buffer.length));
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('X-Frame-Seq', String(frame.seq));
+        return res.status(200).send(frame.buffer);
+    } finally {
+        res.off('close', onClose);
+    }
+};
+
+const stopStream = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const token = req.query.token || req.body?.token;
+    const claims = streamHub.verifyStreamToken(token, deviceId);
+    const viewerId = claims.vid || claims.uid || 'default';
+    streamHub.releaseViewerLease(deviceId, viewerId);
+    return res.json({ success: true });
 };
 
 const listBiometrics = async (req, res) => {
@@ -191,6 +247,8 @@ module.exports = {
     listEvents,
     createStreamToken,
     stream,
+    streamFrame,
+    stopStream,
     listBiometrics,
     captureBiometric,
     saveBiometricSlot,

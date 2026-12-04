@@ -39,7 +39,7 @@ app.use(cors({
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Authorization', 'Content-Type', 'X-Request-Id', 'X-Device-Id', 'X-Device-Timestamp', 'X-Device-Nonce', 'Idempotency-Key'],
-    exposedHeaders: ['X-Request-Id'],
+    exposedHeaders: ['X-Request-Id', 'X-Frame-Seq'],
     maxAge: 600
 }));
 
@@ -51,7 +51,7 @@ const apiLimiter = rateLimit({
     limit: 300,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
-    skip: (req) => req.path === '/device/stream/frame' || /^\/devices\/[^/]+\/stream$/.test(req.path),
+    skip: (req) => req.path === '/device/stream/frame' || /^\/devices\/[^/]+\/stream(\/frame|\/stop)?$/.test(req.path),
     message: { success: false, message: 'Quá nhiều yêu cầu, vui lòng thử lại sau' }
 });
 

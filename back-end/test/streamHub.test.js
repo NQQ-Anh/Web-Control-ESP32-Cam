@@ -142,3 +142,39 @@ test('Node ServerResponse MJPEG viewer stays active after IncomingMessage closes
     assert.equal(streamHub.isStreamActive(deviceId), false);
     streamHub.resetStreamHub();
 });
+
+test('streamHub frame long-poll leases wake immediately on publishFrame, enforce cap, and clean up on release', async () => {
+    streamHub.resetStreamHub();
+    const deviceId = 'dev-poll-1';
+
+    assert.equal(streamHub.isStreamActive(deviceId), false);
+    const waitPromise = streamHub.waitForNextFrame(deviceId, { viewerId: 'v1', afterSeq: 0, waitMs: 2000 });
+    assert.equal(streamHub.isStreamActive(deviceId), true);
+
+    const frame1 = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]);
+    setTimeout(() => {
+        streamHub.publishFrame(deviceId, frame1);
+    }, 15);
+
+    const got1 = await waitPromise;
+    assert.ok(got1);
+    assert.equal(got1.seq, 1);
+    assert.equal(got1.buffer.length, frame1.length);
+
+    // Gọi ngay với afterSeq=0 trả ngay frame mới nhất; gọi với afterSeq=1 + waitMs=20 trả null khi hết giờ
+    const immediate = await streamHub.waitForNextFrame(deviceId, { viewerId: 'v1', afterSeq: 0, waitMs: 100 });
+    assert.equal(immediate?.seq, 1);
+
+    const timedOut = await streamHub.waitForNextFrame(deviceId, { viewerId: 'v1', afterSeq: 1, waitMs: 25 });
+    assert.equal(timedOut, null);
+
+    // Giới hạn tối đa 2 viewer
+    streamHub.touchViewerLease(deviceId, 'v2');
+    assert.throws(() => streamHub.touchViewerLease(deviceId, 'v3'), { statusCode: 429 });
+
+    streamHub.releaseViewerLease(deviceId, 'v1');
+    assert.equal(streamHub.isStreamActive(deviceId), true);
+    streamHub.releaseViewerLease(deviceId, 'v2');
+    assert.equal(streamHub.isStreamActive(deviceId), false);
+    streamHub.resetStreamHub();
+});
