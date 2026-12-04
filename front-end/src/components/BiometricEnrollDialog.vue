@@ -163,7 +163,7 @@ const captureSample = async (modality) => {
     const { data } = await api.post(`/devices/${targetDeviceId.value}/biometrics/capture`, {
       modality,
       slot_index: slotIndex.value,
-    }, { timeout: 25_000 })
+    }, { timeout: 28_000 })
     const result = data.data
     if (!Array.isArray(result?.vector) || !result.vector.length) {
       throw new Error('ESP32-CAM không trả về vector đặc trưng')
@@ -181,7 +181,9 @@ const captureSample = async (modality) => {
       life: 2800,
     })
   } catch (requestError) {
-    toast.add({ severity: 'error', summary: 'Chụp mẫu thất bại', detail: apiMessage(requestError), life: 4500 })
+    const status = requestError?.response?.status
+    const fallback = status ? `Không thể chụp mẫu (HTTP ${status})` : 'Không thể hoàn tất yêu cầu'
+    toast.add({ severity: 'error', summary: 'Chụp mẫu thất bại', detail: apiMessage(requestError, fallback), life: 4500 })
   } finally {
     capturing.value = false
   }
@@ -385,7 +387,7 @@ const submit = async () => {
             </div>
             <Button
               type="button"
-              label="Chụp khuôn mặt"
+              :label="capturing && activeModality === 'face' ? 'Đang chụp...' : 'Chụp khuôn mặt'"
               class="button-secondary"
               :disabled="!isDeviceOnline || capturing || faceSamples.length >= 5"
               :loading="capturing && activeModality === 'face'"
@@ -431,7 +433,7 @@ const submit = async () => {
             </div>
             <Button
               type="button"
-              label="Chụp lòng bàn tay"
+              :label="capturing && activeModality === 'palm' ? 'Đang chụp...' : 'Chụp lòng bàn tay'"
               class="button-secondary"
               :disabled="!isDeviceOnline || capturing || palmSamples.length >= 5"
               :loading="capturing && activeModality === 'palm'"

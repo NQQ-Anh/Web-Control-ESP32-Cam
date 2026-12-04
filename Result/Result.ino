@@ -107,9 +107,16 @@ static PendingAccessReport pendingReport;
 
 // Streaming & chup mau tu xa
 static bool remoteStreamActive = false;
+static constexpr size_t STREAM_UPLOAD_DRAM_CAP = 16 * 1024;
 static uint8_t *streamJpegBuf = nullptr;
+static uint8_t *streamUploadBuf = nullptr;
 static size_t streamJpegLen = 0;
 static uint32_t lastStreamFrameUploadMs = 0;
+static uint32_t s_lastTlsOkMs = 0;
+static bool s_tlsLastUsedForStream = false;
+static uint32_t lastStreamCmdSeq = 0;
+static bool hasStreamCmdSeq = false;
+static bool streamNeedsCommandPoll = false;
 static RemoteCaptureJob captureJob{};
 static RemoteCaptureResult captureResult{};
 static char lastHandledCaptureId[48] = {0};
@@ -535,15 +542,22 @@ static WiFiClientSecure *s_tlsClient = nullptr;
 
 static void resetTlsClient() {
   if (s_tlsClient) s_tlsClient->stop();
+  s_lastTlsOkMs = 0;
+  s_tlsLastUsedForStream = false;
 }
 
-static WiFiClientSecure *ensureTlsClient() {
+static WiFiClientSecure *ensureTlsClient(uint32_t ioTimeoutSec = 4) {
   if (!s_tlsClient) {
     s_tlsClient = new WiFiClientSecure();
     if (!s_tlsClient) return nullptr;
     s_tlsClient->setCACert(ROOT_CA_CERT);
-    s_tlsClient->setHandshakeTimeout(20);
+    s_tlsClient->setHandshakeTimeout(8);
   }
+  uint32_t boundedSec = ioTimeoutSec;
+  if (boundedSec < 2) boundedSec = 2;
+  if (boundedSec > 15) boundedSec = 15;
+  // Luu y: trong arduino-esp32 2.0.14, WiFiClientSecure::setTimeout nhan don vi GIAY
+  s_tlsClient->setTimeout(boundedSec);
   return s_tlsClient;
 }
 
@@ -551,7 +565,8 @@ static Reply apiRequest(const char *method, const String &path,
                         const String &body = "", bool auth = false,
                         bool fresh = false, const char *extraName = nullptr,
                         const String &extraValue = "",
-                        uint32_t timeoutMs = 6500) {
+                        uint32_t timeoutMs = 6500,
+                        bool forceFreshTls = false) {
   Reply reply;
   if (WiFi.status() != WL_CONNECTED || !clockReady) return reply;
 
@@ -560,13 +575,22 @@ static Reply apiRequest(const char *method, const String &path,
   url = API_BASE_URL;
   url += path;
 
+  uint32_t ioSec = (timeoutMs + 999) / 1000;
+  if (ioSec < 4) ioSec = 4;
+
+  if (forceFreshTls ||
+      (s_tlsClient && s_tlsClient->connected() &&
+       (s_tlsLastUsedForStream || (uint32_t)(millis() - s_lastTlsOkMs) > 8000 || s_tlsClient->available() > 0))) {
+    resetTlsClient();
+  }
+
   for (int attempt = 0; attempt < 2; attempt++) {
-    WiFiClientSecure *tls = ensureTlsClient();
+    WiFiClientSecure *tls = ensureTlsClient(ioSec);
     if (!tls) return reply;
     const bool wasConnected = tls->connected();
 
     HTTPClient http;
-    http.setReuse(true);
+    http.setReuse(!forceFreshTls);
     if (!http.begin(*tls, url)) {
       resetTlsClient();
       continue;
@@ -597,6 +621,9 @@ static Reply apiRequest(const char *method, const String &path,
     if (reply.status > 0) {
       reply.body = http.getString();
       http.end();
+      s_lastTlsOkMs = millis();
+      s_tlsLastUsedForStream = false;
+      if (forceFreshTls) resetTlsClient();
       break;
     }
 
@@ -604,7 +631,10 @@ static Reply apiRequest(const char *method, const String &path,
     tls->lastError(error, sizeof(error));
     http.end();
     resetTlsClient();
-    if (attempt == 0 && wasConnected) continue;
+    if (attempt == 0 && wasConnected) {
+      Serial.printf("[HTTPS] Keep-alive stale (%d), retrying fresh TLS...\n", reply.status);
+      continue;
+    }
     Serial.printf("[HTTPS] %s (%d)\n", error, reply.status);
     break;
   }
@@ -626,8 +656,13 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
   url = API_BASE_URL;
   url += path;
 
+  if (s_tlsClient && s_tlsClient->connected() &&
+      ((uint32_t)(millis() - s_lastTlsOkMs) > 8000 || s_tlsClient->available() > 0)) {
+    resetTlsClient();
+  }
+
   for (int attempt = 0; attempt < 2; attempt++) {
-    WiFiClientSecure *tls = ensureTlsClient();
+    WiFiClientSecure *tls = ensureTlsClient(3);
     if (!tls) return reply;
     const bool wasConnected = tls->connected();
 
@@ -637,7 +672,7 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
       resetTlsClient();
       continue;
     }
-    http.setTimeout(2500);
+    http.setTimeout(3000);
     String authHdr = "Bearer ";
     authHdr += accessToken;
     http.addHeader("Authorization", authHdr);
@@ -648,12 +683,17 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
     if (reply.status > 0) {
       reply.body = http.getString();
       http.end();
+      s_lastTlsOkMs = millis();
+      s_tlsLastUsedForStream = true;
       break;
     }
+    char error[96] = {0};
+    tls->lastError(error, sizeof(error));
     http.end();
     resetTlsClient();
-    // Neu socket keep-alive cu vua het han, thoat nhanh de khong khựng stream
+    // Neu socket keep-alive cu vua het han, thu ket noi lai ngay 1 lan
     if (attempt == 0 && wasConnected) continue;
+    if (*error) Serial.printf("[STREAM-HTTPS] %s (%d)\n", error, reply.status);
     break;
   }
   if (reply.status == 401) {
@@ -663,10 +703,11 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
   return reply;
 }
 
-static bool ensureToken() {
+static bool ensureToken(bool bypassCooldown = false) {
   if (accessToken.length() && (int32_t)(millis() - tokenUntil) < 0) return true;
   accessToken = "";
-  if (authAttempted && millis() - lastAuthAttempt < AUTH_RETRY_MS) return false;
+  const uint32_t retryCooldownMs = bypassCooldown ? 5000UL : AUTH_RETRY_MS;
+  if (authAttempted && millis() - lastAuthAttempt < retryCooldownMs) return false;
   authAttempted = true;
   lastAuthAttempt = millis();
 
@@ -1155,7 +1196,7 @@ static void sendCaptureResultOnline() {
   captureResult.ready = false;
   unlockMutex();
 
-  if (!ensureToken()) {
+  if (!ensureToken(true)) {
     free(res);
     return;
   }
@@ -1179,13 +1220,19 @@ static void sendCaptureResultOnline() {
   String json;
   serializeJson(doc, json);
   String capPath = String("/device/capture/") + reqId + "/result";
-  Reply reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 6000);
-  if (reply.status <= 0) {
+  uint32_t sendT0 = millis();
+  // Luon dung TLS sach cho ket qua chup mau de khong bi dinh socket keep-alive cua stream
+  resetTlsClient();
+  Reply reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 5500, true);
+  if (reply.status == 401 && ensureToken(true)) {
+    reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 5500, true);
+  } else if (reply.status <= 0) {
     resetTlsClient();
-    reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 6000);
+    reply = apiRequest("POST", capPath, json, true, true, nullptr, "", 5500, true);
   }
-  Serial.printf("[CAPTURE] Da gui ket qua %s (ok=%s) -> HTTP %d\n",
-                reqId.c_str(), resOk ? "true" : "false", reply.status);
+  Serial.printf("[CAPTURE] Da gui ket qua %s (ok=%s) -> HTTP %d (%lums)\n",
+                reqId.c_str(), resOk ? "true" : "false", reply.status,
+                (unsigned long)(millis() - sendT0));
 }
 
 static void uploadStreamFrameIfDue() {
@@ -1194,12 +1241,18 @@ static void uploadStreamFrameIfDue() {
   if ((uint32_t)(now - lastStreamFrameUploadMs) < STREAM_FRAME_INTERVAL_MS) return;
 
   uint8_t *localCopy = nullptr;
+  bool shouldFreeCopy = false;
   size_t copyLen = 0;
 
   if (streamMutex && xSemaphoreTake(streamMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     if (streamJpegLen > 0 && streamJpegLen <= MAX_STREAM_JPEG_BYTES) {
-      localCopy = (uint8_t *)ps_malloc(streamJpegLen);
-      if (!localCopy) localCopy = (uint8_t *)malloc(streamJpegLen);
+      if (streamUploadBuf && streamJpegLen <= STREAM_UPLOAD_DRAM_CAP) {
+        localCopy = streamUploadBuf;
+      } else {
+        localCopy = (uint8_t *)ps_malloc(streamJpegLen);
+        if (!localCopy) localCopy = (uint8_t *)malloc(streamJpegLen);
+        shouldFreeCopy = (localCopy != nullptr);
+      }
       if (localCopy) {
         memcpy(localCopy, streamJpegBuf, streamJpegLen);
         copyLen = streamJpegLen;
@@ -1212,13 +1265,21 @@ static void uploadStreamFrameIfDue() {
   if (localCopy && copyLen > 0) {
     lastStreamFrameUploadMs = millis();
     Reply reply = apiPostBinary("/device/stream/frame", localCopy, copyLen, "image/jpeg");
-    free(localCopy);
+    if (shouldFreeCopy) free(localCopy);
     if (reply.status != 200) {
       Serial.printf("[STREAM] Upload frame HTTP %d\n", reply.status);
     } else {
       StaticJsonDocument<512> streamRes;
       if (!deserializeJson(streamRes, reply.body)) {
         bool active = streamRes["stream_active"] | true;
+        if (streamRes["cmd_seq"].is<unsigned long>()) {
+          uint32_t srvSeq = (uint32_t)streamRes["cmd_seq"].as<unsigned long>();
+          if (hasStreamCmdSeq && srvSeq != lastStreamCmdSeq) {
+            streamNeedsCommandPoll = true;
+          }
+          lastStreamCmdSeq = srvSeq;
+          hasStreamCmdSeq = true;
+        }
         lockMutex();
         if (!active) remoteStreamActive = false;
         if (streamRes["capture_request"].is<JsonObject>()) {
@@ -1227,7 +1288,7 @@ static void uploadStreamFrameIfDue() {
         unlockMutex();
       }
     }
-  } else if (localCopy) {
+  } else if (shouldFreeCopy && localCopy) {
     free(localCopy);
   }
 }
@@ -1356,11 +1417,22 @@ static void networkTask(void *param) {
     // Uu tien 0: Gui ket qua chup anh sinh trac cho Web ngay lap tuc
     if (hasCaptureRes) {
       sendCaptureResultOnline();
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
     }
 
     // Uu tien 1: Day stream frame neu Web dang xem truc tiep (tam nhuong socket neu dang chup mau)
     if (!captureBusy) {
       uploadStreamFrameIfDue();
+    }
+
+    // Neu vua nhan yeu cau chup tu Web hoac Core 1 da chup xong -> uu tien xu ly/gui ngay, bo qua tac vu phu
+    lockMutex();
+    bool captureStillBusy = captureJob.pending || captureResult.ready;
+    unlockMutex();
+    if (captureStillBusy) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
     }
 
     // Uu tien 2: Xac minh truy cap dong bo neu cache lan dau chua xong
@@ -1393,8 +1465,10 @@ static void networkTask(void *param) {
     // Uu tien 4: Poll lenh dieu khien + trang thai stream/capture
     uint32_t now = millis();
     static uint32_t commandPollIntervalMs = 350;
-    uint32_t effectiveInterval = remoteStreamActive ? 2500 : commandPollIntervalMs;
-    if ((uint32_t)(now - lastCommandPoll) >= effectiveInterval) {
+    bool dueCommandPoll = remoteStreamActive
+        ? (streamNeedsCommandPoll || (uint32_t)(now - lastCommandPoll) >= 12000)
+        : ((uint32_t)(now - lastCommandPoll) >= commandPollIntervalMs);
+    if (dueCommandPoll) {
       lockMutex();
       bool sharedBusy = pendingReport.pending || captureJob.pending || captureResult.ready ||
                         forceSyncNow || !cacheSyncedOnce || doorStateDirty || remoteStreamActive;
@@ -1409,6 +1483,7 @@ static void networkTask(void *param) {
       uint32_t pollElapsedMs = 0;
       bool gotCommands = pollCommands(reqWaitMs, &pollElapsedMs);
       lastCommandPoll = millis();
+      streamNeedsCommandPoll = false;
 
       if (gotCommands || (reqWaitMs > 0 && pollElapsedMs >= 800)) {
         commandPollIntervalMs = 20;
@@ -1459,12 +1534,13 @@ static void networkTask(void *param) {
       lastHeartbeat = millis();
     }
 
-    if (now - lastSyncMs >= SYNC_INTERVAL_MS) {
+    uint32_t syncIntervalEffective = remoteStreamActive ? (SYNC_INTERVAL_MS * 3UL) : SYNC_INTERVAL_MS;
+    if (now - lastSyncMs >= syncIntervalEffective) {
       syncFromServer(false);
       lastSyncMs = millis();
     }
 
-    vTaskDelay(pdMS_TO_TICKS((moreQueuedEvents || remoteStreamActive || commandPollIntervalMs <= 25) ? 15 : 30));
+    vTaskDelay(pdMS_TO_TICKS(remoteStreamActive ? 5 : ((moreQueuedEvents || commandPollIntervalMs <= 25) ? 15 : 30)));
   }
 }
 
@@ -1796,10 +1872,16 @@ static void xuLyRemoteCaptureJob() {
   loopCapTmp->modality = job.modality;
   snprintf(loopCapTmp->requestId, sizeof(loopCapTmp->requestId), "%s", job.requestId);
 
+  uint32_t capT0 = millis();
   datFlash(FLASH_DUTY);
   applyCameraQuality(12);
-  delay(80);
-  bool capOk = chupVaChuanBiKhung(nullptr, nullptr, nullptr, nullptr, true);
+  delay(60);
+  // Xa 2 frame cu trong DMA fb_count=2 de dam bao anh chup dung chat luong 12 moi nhat
+  for (int i = 0; i < 2; i++) {
+    camera_fb_t *stale = esp_camera_fb_get();
+    if (stale) esp_camera_fb_return(stale);
+  }
+  bool capOk = chupVaChuanBiKhung(nullptr, nullptr, nullptr, nullptr, false);
   datFlash(0);
 
   if (!capOk) {
@@ -1819,8 +1901,9 @@ static void xuLyRemoteCaptureJob() {
   memcpy(&captureResult, loopCapTmp, sizeof(RemoteCaptureResult));
   unlockMutex();
 
-  Serial.printf("[CAPTURE] Hoan tat %s: ok=%s dim=%u qual=%.2f %s\n",
+  Serial.printf("[CAPTURE] Hoan tat %s (%lums): ok=%s dim=%u qual=%.2f %s\n",
                 job.modality == BIO_PALM ? "PALM" : "FACE",
+                (unsigned long)(millis() - capT0),
                 loopCapTmp->ok ? "YES" : "NO", loopCapTmp->dim, loopCapTmp->quality,
                 loopCapTmp->ok ? "" : loopCapTmp->errorMsg);
 }
@@ -2111,10 +2194,12 @@ void setup() {
   refGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   prevGray160x120 = (uint8_t *)ps_malloc(MOTION_W * MOTION_H);
   streamJpegBuf = (uint8_t *)ps_malloc(MAX_STREAM_JPEG_BYTES);
+  streamUploadBuf = (uint8_t *)heap_caps_malloc(STREAM_UPLOAD_DRAM_CAP, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!streamUploadBuf) streamUploadBuf = (uint8_t *)ps_malloc(STREAM_UPLOAD_DRAM_CAP);
   loopVecBuf = (float *)ps_malloc(sizeof(float) * MAX_FACE_VEC_DIM);
   loopCapTmp = (RemoteCaptureResult *)ps_malloc(sizeof(RemoteCaptureResult));
   if (!anhRgb || !gray160x120 || !refGray160x120 || !prevGray160x120 || !streamJpegBuf ||
-      !loopVecBuf || !loopCapTmp) {
+      !streamUploadBuf || !loopVecBuf || !loopCapTmp) {
     dungLai("[LOI] Khong cap phat duoc bo dem anh trong PSRAM", true);
   }
 
@@ -2159,8 +2244,8 @@ void loop() {
   // Uu tien cao nhat: Xu ly yeu cau chup mau tu Web neu co
   xuLyRemoteCaptureJob();
 
-  // Dong bo chat luong JPEG dong: 24 (~5KB) khi stream de FPS muot, 12 khi quet/chup
-  applyCameraQuality(remoteStreamActive ? 24 : 12);
+  // Dong bo chat luong JPEG dong: 28 (~4KB) khi stream de FPS muot, 12 khi quet/chup
+  applyCameraQuality(remoteStreamActive ? 28 : 12);
 
   // Dong bo trang thai cua tu Web
   if (isDoorUnlocked()) {
@@ -2310,9 +2395,9 @@ void loop() {
       const bool hasFaceDb = bioStore.hasSamples(BIO_FACE);
       const bool hasPalmDb = bioStore.hasSamples(BIO_PALM);
 
-      // Khi dang xem Live Stream: uu tien giu FPS cao tren Core 1, chi quet dinh ky moi 1.5s neu da co mau luu
+      // Khi dang xem Live Stream: uu tien giu FPS cao tren Core 1, chi quet dinh ky moi 3.0s neu da co mau luu
       if (remoteStreamActive) {
-        bool dueScan = (hasFaceDb || hasPalmDb) && ((uint32_t)(millis() - lastStreamBioCheckMs) >= 1500);
+        bool dueScan = (hasFaceDb || hasPalmDb) && ((uint32_t)(millis() - lastStreamBioCheckMs) >= 3000);
         if (!dueScan) {
           chupKhungStreamChiJpeg();
           delay(25);

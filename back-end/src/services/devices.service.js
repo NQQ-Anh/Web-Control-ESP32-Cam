@@ -6,7 +6,7 @@ const { recordAudit } = require('./audit.service');
 const { createHttpError } = require('../utils/http');
 const { notifyDeviceCommand, getCommandTerminalSeq, waitForCommandTerminal } = require('../utils/commandBus');
 
-const DEVICE_VERIFY_CACHE_TTL_MS = 10_000;
+const DEVICE_VERIFY_CACHE_TTL_MS = 30_000;
 const deviceVerifyCache = new Map();
 
 const invalidateDeviceAuthCache = (deviceId) => {

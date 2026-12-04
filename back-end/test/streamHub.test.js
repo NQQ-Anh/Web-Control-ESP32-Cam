@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { Duplex } = require('node:stream');
 const streamHub = require('../src/utils/streamHub');
+const { createHttpError } = require('../src/utils/http');
+const { errorHandler } = require('../src/middlewares/error.middleware');
 
 const createMockViewer = (backlogBytes = 0) => {
     const chunks = [];
@@ -177,4 +179,79 @@ test('streamHub frame long-poll leases wake immediately on publishFrame, enforce
     streamHub.releaseViewerLease(deviceId, 'v2');
     assert.equal(streamHub.isStreamActive(deviceId), false);
     streamHub.resetStreamHub();
+});
+
+test('streamHub SSE viewers receive base64 frames, replace duplicate viewerId, enforce cap, and release cleanly', () => {
+    streamHub.resetStreamHub();
+    const deviceId = 'dev-sse-1';
+    const v1 = createMockViewer(0);
+    const v1Reconnect = createMockViewer(0);
+    const v2Slow = createMockViewer(256 * 1024);
+    const v3 = createMockViewer(0);
+
+    assert.equal(streamHub.addSseViewer(deviceId, v1, 'viewer-1'), 1);
+    // Reconnecting with same viewerId must replace previous socket instead of returning 429
+    assert.equal(streamHub.addSseViewer(deviceId, v1Reconnect, 'viewer-1'), 1);
+    assert.equal(v1.writableEnded, true);
+
+    assert.equal(streamHub.addSseViewer(deviceId, v2Slow, 'viewer-2'), 2);
+    assert.equal(streamHub.isStreamFull(deviceId, 'viewer-1'), false);
+    assert.equal(streamHub.isStreamFull(deviceId, 'viewer-3'), true);
+    assert.throws(() => streamHub.addSseViewer(deviceId, v3, 'viewer-3'), { statusCode: 429 });
+
+    const frame = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9]);
+    const pub = streamHub.publishFrame(deviceId, frame);
+    assert.deepEqual(pub, { stream_active: true, viewer_count: 2 });
+
+    const out = Buffer.concat(v1Reconnect.chunks).toString('utf8');
+    assert.ok(out.includes('event: frame'));
+    assert.ok(out.includes(`data: ${frame.toString('base64')}`));
+    assert.equal(v2Slow.chunks.length, 0);
+
+    streamHub.releaseViewerLease(deviceId, 'viewer-1');
+    assert.equal(v1Reconnect.writableEnded, true);
+    assert.equal(streamHub.isStreamActive(deviceId), true);
+    streamHub.removeSseViewer(deviceId, v2Slow, 'viewer-2');
+    assert.equal(streamHub.isStreamActive(deviceId), false);
+    streamHub.resetStreamHub();
+});
+
+test('errorHandler preserves 504 and 422 messages while masking generic 500 errors', () => {
+    const makeRes = () => {
+        const res = {
+            statusCode: 200,
+            body: null,
+            status(code) {
+                this.statusCode = code;
+                return this;
+            },
+            json(payload) {
+                this.body = payload;
+                return this;
+            }
+        };
+        return res;
+    };
+
+    const req = { id: 'req-1', method: 'POST', path: '/api/devices/1/biometrics/capture' };
+    const origConsoleError = console.error;
+    console.error = () => {};
+    try {
+        const res504 = makeRes();
+        errorHandler(createHttpError(504, 'Thiết bị không phản hồi chụp ảnh kịp thời'), req, res504);
+        assert.equal(res504.statusCode, 504);
+        assert.equal(res504.body.message, 'Thiết bị không phản hồi chụp ảnh kịp thời');
+
+        const res422 = makeRes();
+        errorHandler(createHttpError(422, 'Khong phat hien khuon mat trong khung hinh'), req, res422);
+        assert.equal(res422.statusCode, 422);
+        assert.equal(res422.body.message, 'Khong phat hien khuon mat trong khung hinh');
+
+        const res500 = makeRes();
+        errorHandler(new Error('secret db connection error'), req, res500);
+        assert.equal(res500.statusCode, 500);
+        assert.equal(res500.body.message, 'Đã xảy ra lỗi máy chủ');
+    } finally {
+        console.error = origConsoleError;
+    }
 });

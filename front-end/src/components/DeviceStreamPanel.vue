@@ -23,6 +23,9 @@ let refreshTokenTimer = null
 let streamToken = ''
 let activeSessionId = 0
 let abortController = null
+let eventSource = null
+let sseFallbackTimer = null
+let transportMode = 'sse'
 let currentObjectUrl = ''
 let fpsFrameCount = 0
 let fpsWindowStart = 0
@@ -37,6 +40,29 @@ const revokeCurrentObjectUrl = () => {
   if (currentObjectUrl) {
     URL.revokeObjectURL(currentObjectUrl)
     currentObjectUrl = ''
+  }
+}
+
+const recordFrameMetric = () => {
+  const now = performance.now()
+  if (!fpsWindowStart) fpsWindowStart = now
+  fpsFrameCount += 1
+  const elapsed = now - fpsWindowStart
+  if (elapsed >= 1000) {
+    streamFps.value = Number(((fpsFrameCount * 1000) / elapsed).toFixed(1))
+    fpsFrameCount = 0
+    fpsWindowStart = now
+  }
+}
+
+const clearSseHandles = () => {
+  if (sseFallbackTimer) {
+    window.clearTimeout(sseFallbackTimer)
+    sseFallbackTimer = null
+  }
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
   }
 }
 
@@ -55,6 +81,9 @@ const fetchStreamToken = async () => {
     if (!streaming.value || activeSessionId !== sessionAtIssue) return
     try {
       await fetchStreamToken()
+      if (streaming.value && activeSessionId === sessionAtIssue && transportMode === 'sse') {
+        openSseStream(sessionAtIssue)
+      }
     } catch {
       // Token refresh will retry inside loop if a 401 occurs.
     }
@@ -69,6 +98,7 @@ const stopStream = () => {
     window.clearTimeout(refreshTokenTimer)
     refreshTokenTimer = null
   }
+  clearSseHandles()
   if (abortController) {
     abortController.abort()
     abortController = null
@@ -77,6 +107,7 @@ const stopStream = () => {
   const tokenToRelease = streamToken
   const devId = props.deviceId
   streamToken = ''
+  transportMode = 'sse'
   streaming.value = false
   connecting.value = false
   firstFrameLoaded.value = false
@@ -91,6 +122,61 @@ const stopStream = () => {
       method: 'POST',
       keepalive: true,
     }).catch(() => {})
+  }
+}
+
+const switchToPollFallback = (sessionId) => {
+  if (!streaming.value || activeSessionId !== sessionId || transportMode === 'poll') return
+  clearSseHandles()
+  transportMode = 'poll'
+  pumpFrames(sessionId)
+}
+
+const openSseStream = (sessionId) => {
+  clearSseHandles()
+  if (!streaming.value || activeSessionId !== sessionId) return
+  if (typeof window === 'undefined' || typeof window.EventSource !== 'function') {
+    switchToPollFallback(sessionId)
+    return
+  }
+
+  transportMode = 'sse'
+  let sseErrorCount = 0
+  const sseUrl = `${apiBaseUrl()}/devices/${props.deviceId}/stream/events?token=${encodeURIComponent(streamToken)}`
+  const es = new window.EventSource(sseUrl)
+  eventSource = es
+
+  if (!firstFrameLoaded.value) {
+    sseFallbackTimer = window.setTimeout(() => {
+      if (streaming.value && activeSessionId === sessionId && !firstFrameLoaded.value) {
+        switchToPollFallback(sessionId)
+      }
+    }, 6000)
+  }
+
+  es.addEventListener('frame', (event) => {
+    if (!streaming.value || activeSessionId !== sessionId || eventSource !== es) return
+    if (sseFallbackTimer) {
+      window.clearTimeout(sseFallbackTimer)
+      sseFallbackTimer = null
+    }
+    sseErrorCount = 0
+    if (event?.data) {
+      revokeCurrentObjectUrl()
+      imgSrc.value = `data:image/jpeg;base64,${event.data}`
+      firstFrameLoaded.value = true
+      connecting.value = false
+      error.value = ''
+      recordFrameMetric()
+    }
+  })
+
+  es.onerror = () => {
+    if (!streaming.value || activeSessionId !== sessionId || eventSource !== es) return
+    sseErrorCount += 1
+    if (sseErrorCount >= 2 || es.readyState === window.EventSource.CLOSED) {
+      switchToPollFallback(sessionId)
+    }
   }
 }
 
@@ -148,15 +234,7 @@ const pumpFrames = async (sessionId) => {
         currentObjectUrl = nextUrl
         imgSrc.value = nextUrl
         firstFrameLoaded.value = true
-        const now = performance.now()
-        if (!fpsWindowStart) fpsWindowStart = now
-        fpsFrameCount += 1
-        const elapsed = now - fpsWindowStart
-        if (elapsed >= 1000) {
-          streamFps.value = Number(((fpsFrameCount * 1000) / elapsed).toFixed(1))
-          fpsFrameCount = 0
-          fpsWindowStart = now
-        }
+        recordFrameMetric()
         if (prevUrl) window.setTimeout(() => URL.revokeObjectURL(prevUrl), 80)
       }
 
@@ -193,7 +271,7 @@ const startStream = async () => {
     if (activeSessionId !== sessionId) return
     streaming.value = true
     connecting.value = false
-    pumpFrames(sessionId)
+    openSseStream(sessionId)
   } catch (requestError) {
     error.value = apiMessage(requestError, 'Không thể khởi tạo xem trực tiếp')
     stopStream()
@@ -238,7 +316,7 @@ onBeforeUnmount(stopStream)
           class="stream-dot"
           :class="streaming ? 'is-live' : ''"
         />
-        <span>{{ streaming ? (streamFps > 0 ? `Đang phát trực tiếp · ${streamFps} FPS` : 'Đang phát trực tiếp (QVGA JPEG)') : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
+        <span>{{ streaming ? (streamFps > 0 ? `Đang phát trực tiếp · ${streamFps} FPS` : 'Đang kết nối luồng trực tiếp...') : (online ? 'Camera sẵn sàng phát khi bật' : 'Thiết bị ngoại tuyến') }}</span>
       </div>
       <div class="stream-controls">
         <div

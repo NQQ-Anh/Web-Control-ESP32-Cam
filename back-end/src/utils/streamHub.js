@@ -26,6 +26,7 @@ const getOrCreateDeviceState = (deviceId) => {
     if (!state) {
         state = {
             viewers: new Set(),
+            sseViewers: new Map(),
             leases: new Map(),
             frameWaiters: new Set(),
             frameSeq: 0,
@@ -46,7 +47,7 @@ const pruneExpiredLeases = (state, now = Date.now()) => {
 
 const activeViewerCount = (state, now = Date.now()) => {
     pruneExpiredLeases(state, now);
-    return state.viewers.size + state.leases.size;
+    return state.viewers.size + state.sseViewers.size + state.leases.size;
 };
 
 const clearDeviceIfIdle = (deviceId, state) => {
@@ -78,7 +79,15 @@ const scheduleIdleCleanup = (deviceId, state) => {
                 // Ignore closed sockets during idle sweep.
             }
         }
+        for (const res of Array.from(latest.sseViewers.values())) {
+            try {
+                if (!res.writableEnded && !res.destroyed) res.end();
+            } catch {
+                // Ignore closed SSE sockets during idle sweep.
+            }
+        }
         latest.viewers.clear();
+        latest.sseViewers.clear();
         latest.leases.clear();
         latest.lastFrame = null;
         latest.lastFrameAt = 0;
@@ -138,6 +147,65 @@ const writeMjpegFrame = (res, buffer) => {
     res.write(buildMjpegChunk(buffer));
 };
 
+const writeSseFrame = (res, seq, buffer) => {
+    res.write(`id: ${seq}\nevent: frame\ndata: ${buffer.toString('base64')}\n\n`);
+};
+
+const addSseViewer = (deviceId, res, viewerId = 'default') => {
+    const id = String(viewerId || 'default');
+    const state = getOrCreateDeviceState(deviceId);
+    const existing = state.sseViewers.get(id);
+    const prevCount = activeViewerCount(state);
+
+    if (!existing && prevCount >= MAX_VIEWERS_PER_DEVICE) {
+        throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
+    }
+
+    if (existing && existing !== res) {
+        try {
+            if (!existing.writableEnded && !existing.destroyed) existing.end();
+        } catch {
+            // Ignore stale SSE socket cleanup errors.
+        }
+    }
+
+    state.sseViewers.set(id, res);
+    scheduleIdleCleanup(deviceId, state);
+
+    if (prevCount === 0) {
+        notifyDeviceCommand(deviceId);
+    }
+
+    if (state.lastFrame && Date.now() - state.lastFrameAt <= LAST_FRAME_REPLAY_MS) {
+        try {
+            if (!res.writableEnded && !res.destroyed) {
+                writeSseFrame(res, state.frameSeq || 1, state.lastFrame);
+            }
+        } catch {
+            // Viewer closed immediately.
+        }
+    }
+    return activeViewerCount(state);
+};
+
+const removeSseViewer = (deviceId, res, viewerId = null) => {
+    const state = devicesState.get(deviceId);
+    if (!state) return 0;
+    if (viewerId !== null && viewerId !== undefined) {
+        const id = String(viewerId);
+        if (!res || state.sseViewers.get(id) === res) {
+            state.sseViewers.delete(id);
+        }
+    } else if (res) {
+        for (const [id, entry] of state.sseViewers.entries()) {
+            if (entry === res) state.sseViewers.delete(id);
+        }
+    }
+    if (clearDeviceIfIdle(deviceId, state)) return 0;
+    scheduleIdleCleanup(deviceId, state);
+    return activeViewerCount(state);
+};
+
 const addViewer = (deviceId, res) => {
     const state = getOrCreateDeviceState(deviceId);
     const prevCount = activeViewerCount(state);
@@ -195,7 +263,17 @@ const touchViewerLease = (deviceId, viewerId, ttlMs = DEFAULT_LEASE_TTL_MS) => {
 const releaseViewerLease = (deviceId, viewerId) => {
     const state = devicesState.get(deviceId);
     if (!state) return 0;
-    state.leases.delete(String(viewerId || 'default'));
+    const id = String(viewerId || 'default');
+    state.leases.delete(id);
+    const sseRes = state.sseViewers.get(id);
+    if (sseRes) {
+        state.sseViewers.delete(id);
+        try {
+            if (!sseRes.writableEnded && !sseRes.destroyed) sseRes.end();
+        } catch {
+            // Ignore closed SSE response.
+        }
+    }
     if (clearDeviceIfIdle(deviceId, state)) return 0;
     scheduleIdleCleanup(deviceId, state);
     return activeViewerCount(state);
@@ -281,6 +359,21 @@ const publishFrame = (deviceId, buffer) => {
         }
     }
 
+    for (const [id, sseRes] of Array.from(state.sseViewers.entries())) {
+        if (sseRes.writableEnded || sseRes.destroyed) {
+            state.sseViewers.delete(id);
+            continue;
+        }
+        if ((sseRes.writableLength || 0) > MAX_WRITABLE_BACKLOG_BYTES) {
+            continue;
+        }
+        try {
+            writeSseFrame(sseRes, state.frameSeq, buffer);
+        } catch {
+            state.sseViewers.delete(id);
+        }
+    }
+
     const count = activeViewerCount(state);
     if (count === 0) {
         clearDeviceIfIdle(deviceId, state);
@@ -299,7 +392,10 @@ const isStreamFull = (deviceId, viewerId = null) => {
     const state = devicesState.get(deviceId);
     if (!state) return false;
     const count = activeViewerCount(state);
-    if (viewerId && state.leases.has(String(viewerId))) return false;
+    if (viewerId) {
+        const id = String(viewerId);
+        if (state.leases.has(id) || state.sseViewers.has(id)) return false;
+    }
     return count >= MAX_VIEWERS_PER_DEVICE;
 };
 
@@ -373,6 +469,7 @@ const resetStreamHub = () => {
     for (const [, state] of devicesState.entries()) {
         if (state.idleTimer) clearTimeout(state.idleTimer);
         state.viewers.clear();
+        state.sseViewers.clear();
         state.leases.clear();
         state.frameWaiters.clear();
         state.lastFrame = null;
@@ -391,6 +488,8 @@ module.exports = {
     verifyStreamToken,
     addViewer,
     removeViewer,
+    addSseViewer,
+    removeSseViewer,
     touchViewerLease,
     releaseViewerLease,
     waitForNextFrame,

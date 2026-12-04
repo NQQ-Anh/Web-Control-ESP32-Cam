@@ -99,15 +99,21 @@ bool BiometricEngine::isEspDlFaceS8Available() const {
 #endif
 }
 
+static void *allocDramOrPsram(size_t bytes) {
+  void *ptr = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return ptr ? ptr : ps_malloc(bytes);
+}
+
 bool BiometricEngine::init() {
   if (initialized_) return true;
 
-  patch64_   = (uint8_t *)ps_malloc(BIO_PATCH_SIDE * BIO_PATCH_SIDE);
-  norm64_    = (float *)ps_malloc(sizeof(float) * BIO_PATCH_SIDE * BIO_PATCH_SIDE);
+  // Dat cac mang tinh toan nong (patch64/norm64/Gabor kernel ~24 KB) trong Internal DRAM de tang toc Gabor ~4x
+  patch64_   = (uint8_t *)allocDramOrPsram(BIO_PATCH_SIDE * BIO_PATCH_SIDE);
+  norm64_    = (float *)allocDramOrPsram(sizeof(float) * BIO_PATCH_SIDE * BIO_PATCH_SIDE);
   intSum_    = (int32_t *)ps_malloc(sizeof(int32_t) * (BIO_PATCH_SIDE + 1) * (BIO_PATCH_SIDE + 1));
   intSumSq_  = (uint32_t *)ps_malloc(sizeof(uint32_t) * (BIO_PATCH_SIDE + 1) * (BIO_PATCH_SIDE + 1));
-  gaborReal_ = (float *)ps_malloc(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
-  gaborImag_ = (float *)ps_malloc(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
+  gaborReal_ = (float *)allocDramOrPsram(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
+  gaborImag_ = (float *)allocDramOrPsram(sizeof(float) * GABOR_ORIENTATIONS * GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE);
   rgb565_    = (uint16_t *)ps_malloc(sizeof(uint16_t) * 320 * 240);
 
   if (!patch64_ || !norm64_ || !intSum_ || !intSumSq_ || !gaborReal_ || !gaborImag_ || !rgb565_) {
@@ -252,10 +258,12 @@ void BiometricEngine::extractGaborCompCode160(float *outVec) {
   const int W = BIO_PATCH_SIDE;
   const int kArea = GABOR_KERNEL_SIZE * GABOR_KERNEL_SIZE;
 
-  // 16 o (4x4), moi o 10 dac trung (6 huong Gabor + 4 gradient dinh huong) = 160 chieu
-  for (int y = GABOR_HALF; y < W - GABOR_HALF; y++) {
+  static constexpr int GABOR_STEP = 2;
+
+  // 16 o (4x4), buoc nhay 2px (28x28 = 784 diem, an toan Nyquist cho lambda=5), moi o 10 dac trung = 160 chieu
+  for (int y = GABOR_HALF; y < W - GABOR_HALF; y += GABOR_STEP) {
     const int by = (y * 4) / W;
-    for (int x = GABOR_HALF; x < W - GABOR_HALF; x++) {
+    for (int x = GABOR_HALF; x < W - GABOR_HALF; x += GABOR_STEP) {
       const int bx = (x * 4) / W;
       const int blockIdx = by * 4 + bx;
       float *gaborBins = outVec + blockIdx * 10;

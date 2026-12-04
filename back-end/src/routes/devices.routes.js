@@ -8,6 +8,7 @@ const controller = require('../controllers/devices.controller');
 // MJPEG stream và long-poll JPEG frame dùng token query ngắn hạn vì thẻ <img>/keepalive không cần JWT Supabase trên URL.
 router.get('/:id/stream', asyncHandler(controller.stream));
 router.get('/:id/stream/frame', asyncHandler(controller.streamFrame));
+router.get('/:id/stream/events', asyncHandler(controller.streamEvents));
 router.post('/:id/stream/stop', asyncHandler(controller.stopStream));
 
 router.use(authenticate);

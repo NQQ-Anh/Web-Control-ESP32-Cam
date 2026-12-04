@@ -2,6 +2,7 @@ const devicesService = require('../services/devices.service');
 const deviceApiService = require('../services/deviceApi.service');
 const biometricsService = require('../services/biometrics.service');
 const streamHub = require('../utils/streamHub');
+const { getDeviceCommandSeq } = require('../utils/commandBus');
 const { parseSingleVectorPayload } = require('../utils/biometricVectors');
 const { createHttpError, isPlainObject, assertUuid } = require('../utils/http');
 
@@ -108,7 +109,12 @@ const enrollmentResult = async (req, res) => {
 const streamFrame = async (req, res) => {
     const result = streamHub.publishFrame(req.device.id, req.body);
     const meta = streamHub.getDeviceSessionMeta(req.device.id);
-    return res.json({ success: true, ...result, capture_request: meta.capture_request });
+    return res.json({
+        success: true,
+        ...result,
+        capture_request: meta.capture_request,
+        cmd_seq: getDeviceCommandSeq(req.device.id)
+    });
 };
 
 const captureResult = async (req, res) => {

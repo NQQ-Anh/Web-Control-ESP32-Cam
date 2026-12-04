@@ -172,6 +172,55 @@ const streamFrame = async (req, res) => {
     }
 };
 
+const streamEvents = async (req, res) => {
+    const deviceId = assertUuid(req.params.id);
+    const claims = streamHub.verifyStreamToken(req.query.token, deviceId);
+    const viewerId = claims.vid || claims.uid || 'default';
+    if (streamHub.isStreamFull(deviceId, viewerId)) {
+        throw createHttpError(429, 'Quá số lượng người xem stream đồng thời trên thiết bị này');
+    }
+
+    req.socket?.setNoDelay?.(true);
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Content-Encoding', 'identity');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    res.write(': connected\n\n');
+
+    streamHub.addSseViewer(deviceId, res, viewerId);
+
+    let cleaned = false;
+    const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearInterval(keepAliveTimer);
+        clearTimeout(maxSessionTimer);
+        streamHub.removeSseViewer(deviceId, res, viewerId);
+    };
+
+    const keepAliveTimer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+            res.write(': ping\n\n');
+        }
+    }, 15_000);
+    if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
+
+    const maxSessionTimer = setTimeout(() => {
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) res.end();
+    }, 5 * 60_000);
+    if (typeof maxSessionTimer.unref === 'function') maxSessionTimer.unref();
+
+    // Chỉ lắng nghe res ('close'/'error'); trên Node >= 16 req 'close' nổ ngay khi đọc xong GET header.
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+};
+
 const stopStream = async (req, res) => {
     const deviceId = assertUuid(req.params.id);
     const token = req.query.token || req.body?.token;
@@ -206,7 +255,7 @@ const captureBiometric = async (req, res) => {
     const result = await streamHub.requestCapture(deviceId, {
         modality: req.body.modality,
         slotIndex,
-        timeoutMs: 18_000
+        timeoutMs: 20_000
     });
     return res.json({ success: true, data: result });
 };
@@ -248,6 +297,7 @@ module.exports = {
     createStreamToken,
     stream,
     streamFrame,
+    streamEvents,
     stopStream,
     listBiometrics,
     captureBiometric,

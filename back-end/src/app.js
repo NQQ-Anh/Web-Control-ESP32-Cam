@@ -51,7 +51,7 @@ const apiLimiter = rateLimit({
     limit: 300,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
-    skip: (req) => req.path === '/device/stream/frame' || /^\/devices\/[^/]+\/stream(\/frame|\/stop)?$/.test(req.path),
+    skip: (req) => req.path === '/device/stream/frame' || /^\/devices\/[^/]+\/stream(\/frame|\/events|\/stop)?$/.test(req.path),
     message: { success: false, message: 'Quá nhiều yêu cầu, vui lòng thử lại sau' }
 });
 
