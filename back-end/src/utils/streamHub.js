@@ -14,6 +14,15 @@ let fallbackStreamSecret = null;
 const devicesState = new Map();
 const captureRequests = new Map();
 const devicePublishers = new Map();
+const stopGraceTimers = new Map();
+
+const cancelStopGrace = (deviceId) => {
+    const timer = stopGraceTimers.get(deviceId);
+    if (timer) {
+        clearTimeout(timer);
+        stopGraceTimers.delete(deviceId);
+    }
+};
 
 const streamSecret = () => {
     const configured = process.env.STREAM_TOKEN_SECRET || process.env.DEVICE_TOKEN_SECRET || process.env.DEVICE_JWT_SECRET;
@@ -52,7 +61,7 @@ const activeViewerCount = (state, now = Date.now()) => {
     return state.viewers.size + state.sseViewers.size + state.wsViewers.size + state.leases.size;
 };
 
-const clearDeviceIfIdle = (deviceId, state) => {
+const clearDeviceIfIdle = (deviceId, state, { graceMs = 0 } = {}) => {
     if (activeViewerCount(state) > 0) return false;
     if (state.idleTimer) clearTimeout(state.idleTimer);
     state.idleTimer = null;
@@ -62,7 +71,19 @@ const clearDeviceIfIdle = (deviceId, state) => {
     state.frameWaiters.clear();
     devicesState.delete(deviceId);
     for (const notify of waiters) notify(null);
-    pushDeviceControl(deviceId);
+    cancelStopGrace(deviceId);
+    if (graceMs > 0) {
+        const graceTimer = setTimeout(() => {
+            stopGraceTimers.delete(deviceId);
+            if (!isStreamActive(deviceId)) {
+                pushDeviceControl(deviceId);
+            }
+        }, graceMs);
+        if (typeof graceTimer.unref === 'function') graceTimer.unref();
+        stopGraceTimers.set(deviceId, graceTimer);
+    } else {
+        pushDeviceControl(deviceId);
+    }
     return true;
 };
 
@@ -164,6 +185,7 @@ const writeSseFrame = (res, seq, buffer) => {
 };
 
 const addSseViewer = (deviceId, res, viewerId = 'default') => {
+    cancelStopGrace(deviceId);
     const id = String(viewerId || 'default');
     const state = getOrCreateDeviceState(deviceId);
     const existing = state.sseViewers.get(id);
@@ -219,6 +241,7 @@ const removeSseViewer = (deviceId, res, viewerId = null) => {
 };
 
 const addWsViewer = (deviceId, ws, viewerId = 'default') => {
+    cancelStopGrace(deviceId);
     const id = String(viewerId || 'default');
     const state = getOrCreateDeviceState(deviceId);
     const existing = state.wsViewers.get(id);
@@ -256,7 +279,7 @@ const addWsViewer = (deviceId, ws, viewerId = 'default') => {
     return activeViewerCount(state);
 };
 
-const removeWsViewer = (deviceId, ws, viewerId = null) => {
+const removeWsViewer = (deviceId, ws, viewerId = null, options = {}) => {
     const state = devicesState.get(deviceId);
     if (!state) return 0;
     if (viewerId !== null && viewerId !== undefined) {
@@ -269,7 +292,7 @@ const removeWsViewer = (deviceId, ws, viewerId = null) => {
             if (entry === ws) state.wsViewers.delete(id);
         }
     }
-    if (clearDeviceIfIdle(deviceId, state)) return 0;
+    if (clearDeviceIfIdle(deviceId, state, { graceMs: options.graceMs || 0 })) return 0;
     scheduleIdleCleanup(deviceId, state);
     return activeViewerCount(state);
 };
@@ -307,6 +330,7 @@ function pushDeviceControl(deviceId, extra = {}) {
 const getFrameSeq = (deviceId) => devicesState.get(deviceId)?.frameSeq || 0;
 
 const addViewer = (deviceId, res) => {
+    cancelStopGrace(deviceId);
     const state = getOrCreateDeviceState(deviceId);
     const prevCount = activeViewerCount(state);
     if (prevCount >= MAX_VIEWERS_PER_DEVICE) {
@@ -341,6 +365,7 @@ const removeViewer = (deviceId, res) => {
 };
 
 const touchViewerLease = (deviceId, viewerId, ttlMs = DEFAULT_LEASE_TTL_MS) => {
+    cancelStopGrace(deviceId);
     const id = String(viewerId || 'default');
     const state = getOrCreateDeviceState(deviceId);
     const now = Date.now();
@@ -361,6 +386,7 @@ const touchViewerLease = (deviceId, viewerId, ttlMs = DEFAULT_LEASE_TTL_MS) => {
 };
 
 const releaseViewerLease = (deviceId, viewerId) => {
+    cancelStopGrace(deviceId);
     const state = devicesState.get(deviceId);
     if (!state) return 0;
     const id = String(viewerId || 'default');
@@ -591,6 +617,10 @@ const getDeviceSessionMeta = (deviceId) => {
 };
 
 const resetStreamHub = () => {
+    for (const timer of stopGraceTimers.values()) {
+        clearTimeout(timer);
+    }
+    stopGraceTimers.clear();
     for (const [, state] of devicesState.entries()) {
         if (state.idleTimer) clearTimeout(state.idleTimer);
         state.viewers.clear();

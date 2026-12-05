@@ -368,3 +368,38 @@ test('streamHub WS viewers receive binary JPEG frames, skip backlogged sockets, 
     streamHub.clearDevicePublisher(deviceId, mockPublisher);
     streamHub.resetStreamHub();
 });
+
+test('streamHub removeWsViewer with graceMs delays stream_active=false and cancels when viewer reconnects', async () => {
+    streamHub.resetStreamHub();
+    const deviceId = 'dev-grace-1';
+    const sent = [];
+    const mockPublisher = {
+        readyState: 1,
+        send(payload) { sent.push(JSON.parse(payload)); },
+        close() { this.readyState = 3; }
+    };
+    const makeViewer = () => ({ readyState: 1, bufferedAmount: 0, send() {}, close() { this.readyState = 3; } });
+
+    streamHub.setDevicePublisher(deviceId, mockPublisher);
+    const v1 = makeViewer();
+    streamHub.addWsViewer(deviceId, v1, 'vw-grace');
+    const countAfterFirstConnect = sent.length;
+
+    // Removing with graceMs must NOT immediately push stream_active: false
+    streamHub.removeWsViewer(deviceId, v1, 'vw-grace', { graceMs: 40 });
+    assert.equal(sent.length, countAfterFirstConnect);
+
+    // Reconnecting before graceMs expires must cancel the stop control
+    const v1Reconnect = makeViewer();
+    streamHub.addWsViewer(deviceId, v1Reconnect, 'vw-grace');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sent.some((m) => m.stream_active === false), false);
+
+    // Removing again with graceMs and waiting past graceMs pushes stream_active: false
+    streamHub.removeWsViewer(deviceId, v1Reconnect, 'vw-grace', { graceMs: 30 });
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(sent.at(-1)?.stream_active, false);
+
+    streamHub.clearDevicePublisher(deviceId, mockPublisher);
+    streamHub.resetStreamHub();
+});

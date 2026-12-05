@@ -29,6 +29,9 @@ let activeSessionId = 0
 let abortController = null
 let wsSocket = null
 let wsFallbackTimer = null
+let wsReconnectTimer = null
+let wsEverOpened = false
+let wsReconnectAttempts = 0
 let pendingBlob = null
 let drawingFrame = false
 let eventSource = null
@@ -67,6 +70,10 @@ const clearWsHandles = () => {
   if (wsFallbackTimer) {
     window.clearTimeout(wsFallbackTimer)
     wsFallbackTimer = null
+  }
+  if (wsReconnectTimer) {
+    window.clearTimeout(wsReconnectTimer)
+    wsReconnectTimer = null
   }
   if (wsSocket) {
     wsSocket.onopen = null
@@ -182,6 +189,8 @@ const stopStream = () => {
   streamToken = ''
   transportMode = 'ws'
   transportLabel.value = ''
+  wsEverOpened = false
+  wsReconnectAttempts = 0
   pendingBlob = null
   drawingFrame = false
   useCanvas.value = false
@@ -229,6 +238,11 @@ const openWsStream = (sessionId) => {
   wsSocket = ws
 
   ws.onopen = () => {
+    if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
+    if (wsFallbackTimer) {
+      window.clearTimeout(wsFallbackTimer)
+      wsFallbackTimer = null
+    }
     if (prevWs && prevWs !== ws) {
       prevWs.onopen = null
       prevWs.onmessage = null
@@ -236,16 +250,16 @@ const openWsStream = (sessionId) => {
       prevWs.onclose = null
       try { prevWs.close(1000) } catch { /* ignore */ }
     }
+    wsEverOpened = true
+    wsReconnectAttempts = 0
     transportLabel.value = 'WS'
   }
 
-  if (!firstFrameLoaded.value) {
-    wsFallbackTimer = window.setTimeout(() => {
-      if (streaming.value && activeSessionId === sessionId && wsSocket === ws && !firstFrameLoaded.value) {
-        switchToSseFallback(sessionId)
-      }
-    }, 5000)
-  }
+  wsFallbackTimer = window.setTimeout(() => {
+    if (streaming.value && activeSessionId === sessionId && wsSocket === ws && !wsEverOpened) {
+      switchToSseFallback(sessionId)
+    }
+  }, 8000)
 
   ws.onmessage = (event) => {
     if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
@@ -274,15 +288,30 @@ const openWsStream = (sessionId) => {
     }
   }
 
-  ws.onerror = () => {
+  const handleWsDisconnect = () => {
     if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
-    switchToSseFallback(sessionId)
+    ws.onopen = null
+    ws.onmessage = null
+    ws.onerror = null
+    ws.onclose = null
+    clearWsHandles()
+
+    if (!wsEverOpened || wsReconnectAttempts >= 3) {
+      switchToSseFallback(sessionId)
+      return
+    }
+
+    wsReconnectAttempts += 1
+    wsReconnectTimer = window.setTimeout(() => {
+      wsReconnectTimer = null
+      if (streaming.value && activeSessionId === sessionId) {
+        openWsStream(sessionId)
+      }
+    }, 800)
   }
 
-  ws.onclose = () => {
-    if (!streaming.value || activeSessionId !== sessionId || wsSocket !== ws) return
-    switchToSseFallback(sessionId)
-  }
+  ws.onerror = handleWsDisconnect
+  ws.onclose = handleWsDisconnect
 }
 
 const switchToPollFallback = (sessionId) => {
@@ -311,12 +340,22 @@ const openSseStream = (sessionId) => {
   const es = new window.EventSource(sseUrl)
   eventSource = es
 
+  let sseEverOpened = false
   if (!firstFrameLoaded.value) {
     sseFallbackTimer = window.setTimeout(() => {
-      if (streaming.value && activeSessionId === sessionId && !firstFrameLoaded.value) {
+      if (streaming.value && activeSessionId === sessionId && !sseEverOpened && !firstFrameLoaded.value) {
         switchToPollFallback(sessionId)
       }
-    }, 6000)
+    }, 8000)
+  }
+
+  es.onopen = () => {
+    if (!streaming.value || activeSessionId !== sessionId || eventSource !== es) return
+    sseEverOpened = true
+    if (sseFallbackTimer) {
+      window.clearTimeout(sseFallbackTimer)
+      sseFallbackTimer = null
+    }
   }
 
   es.addEventListener('frame', (event) => {

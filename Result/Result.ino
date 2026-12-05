@@ -600,6 +600,7 @@ static Reply apiRequest(const char *method, const String &path,
       resetTlsClient();
       continue;
     }
+    http.setConnectTimeout(10000);
     http.setTimeout((uint16_t)timeoutMs);
     http.addHeader("Accept", "application/json");
 
@@ -678,6 +679,7 @@ static Reply apiPostBinary(const String &path, const uint8_t *buf, size_t len, c
       resetTlsClient();
       continue;
     }
+    http.setConnectTimeout(10000);
     http.setTimeout(5000);
     String authHdr = "Bearer ";
     authHdr += accessToken;
@@ -1539,9 +1541,10 @@ static void networkTask(void *param) {
     }
 
     if (streamWantedNow) {
+      static uint32_t wsStatFrames = 0;
+      static uint32_t wsStatStartMs = 0;
       bool needRestYield = hasPending || dirtyDoorNow || streamNeedsCommandPoll ||
-                           needInitialOrForcedSync || ((int32_t)(millis() - tokenUntil) >= 0) ||
-                           (accessEventQueue && uxQueueMessagesWaiting(accessEventQueue) > 0);
+                           wasForceSync || ((int32_t)(millis() - tokenUntil) >= 0);
       if (needRestYield && wsStream.isConnected()) {
         wsStream.close();
         wsInFlight = 0;
@@ -1556,6 +1559,8 @@ static void networkTask(void *param) {
             wsInFlight = 0;
             wsLastSendMs = 0;
             wsLastAckMs = millis();
+            wsStatFrames = 0;
+            wsStatStartMs = millis();
             Serial.println("[STREAM-WS] Da ket noi WebSocket nhi phan thanh cong!");
           } else {
             resetTlsClient();
@@ -1621,6 +1626,16 @@ static void networkTask(void *param) {
                 wsLastSendMs = millis();
                 if (wsStream.sendBinary(streamUploadBuf, copyLen)) {
                   wsInFlight++;
+                  wsStatFrames++;
+                  uint32_t statElapsed = millis() - wsStatStartMs;
+                  if (statElapsed >= 5000) {
+                    float fps = (float)wsStatFrames * 1000.0f / (float)statElapsed;
+                    Serial.printf("[STREAM-WS] %.1f FPS | inFlight=%lu | InternalFree=%u\n",
+                                  fps, (unsigned long)wsInFlight,
+                                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                    wsStatFrames = 0;
+                    wsStatStartMs = millis();
+                  }
                 } else {
                   Serial.println("[STREAM-WS] Gui frame that bai -> dong WS");
                   wsStream.close();
@@ -2540,7 +2555,7 @@ void loop() {
       digitalWrite(PIN_LED_DO, LED_OFF_LEVEL);
       digitalWrite(PIN_LED_XANH, LED_ON_LEVEL);
       if (remoteStreamActive) chupKhungStreamChiJpeg();
-      delay(remoteStreamActive ? 90 : 40);
+      delay(remoteStreamActive ? 15 : 40);
       break;
 
     case TT_THAT_BAI:
@@ -2561,7 +2576,7 @@ void loop() {
           mocThoiGian = millis();
         }
       }
-      delay(40);
+      delay(remoteStreamActive ? 15 : 40);
       break;
 
     case TT_TAM_KHOA:
@@ -2577,7 +2592,7 @@ void loop() {
         trangThai = TT_CHO;
         mocThoiGian = millis();
       }
-      delay(60);
+      delay(remoteStreamActive ? 15 : 60);
       break;
 
     case TT_CHO: {
@@ -2586,7 +2601,7 @@ void loop() {
       if (!isBiometricAllowedNow()) {
         // Dang bi vo hieu hoa tu Web -> giu stream neu Web xem, KHONG quet sinh trac
         if (remoteStreamActive) chupKhungStreamChiJpeg();
-        delay(remoteStreamActive ? 100 : 180);
+        delay(remoteStreamActive ? 15 : 180);
         break;
       }
 
@@ -2612,32 +2627,27 @@ void loop() {
 
       if (!autoScanEnabled) {
         if (remoteStreamActive) chupKhungStreamChiJpeg();
-        delay(80);
+        delay(remoteStreamActive ? 15 : 80);
         break;
       }
 
       if ((int32_t)(millis() - postUnlockUntilMs) < 0) {
         if (remoteStreamActive) chupKhungStreamChiJpeg();
-        delay(50);
+        delay(remoteStreamActive ? 15 : 50);
+        break;
+      }
+
+      // Khi dang xem Live Stream: tam dung quet sinh trac tu dong de giu FPS toi da va tranh spam unknown_palm/face
+      if (remoteStreamActive) {
+        chupKhungStreamChiJpeg();
+        delay(5);
         break;
       }
 
       int bgMad = 0, frameMad = 0, skinPct = 0, roiMean = 0;
       bool frameDiffValid = false;
-      static uint32_t lastStreamBioCheckMs = 0;
       const bool hasFaceDb = bioStore.hasSamples(BIO_FACE);
       const bool hasPalmDb = bioStore.hasSamples(BIO_PALM);
-
-      // Khi dang xem Live Stream: uu tien giu FPS cao tren Core 1, chi quet dinh ky moi 3.0s neu da co mau luu
-      if (remoteStreamActive) {
-        bool dueScan = (hasFaceDb || hasPalmDb) && ((uint32_t)(millis() - lastStreamBioCheckMs) >= 3000);
-        if (!dueScan) {
-          chupKhungStreamChiJpeg();
-          delay(5);
-          break;
-        }
-        lastStreamBioCheckMs = millis();
-      }
 
       if (!chupVaChuanBiKhung(&bgMad, &frameMad, &skinPct, &roiMean, false, &frameDiffValid)) {
         delay(100);

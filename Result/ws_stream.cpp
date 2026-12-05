@@ -266,7 +266,7 @@ WsPollResult WsStreamClient::pollIncoming(String &outText) {
     connected_ = false;
     return WS_POLL_CLOSED;
   }
-  if (tls_->available() < 2) return WS_POLL_NONE;
+  if (tls_->available() <= 0) return WS_POLL_NONE;
 
   uint8_t hdr[2];
   if (!readExact(hdr, 2, 1000)) {

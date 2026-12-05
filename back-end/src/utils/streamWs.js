@@ -174,7 +174,7 @@ const attachStreamWebSocketServer = (httpServer) => {
                         cleaned = true;
                         clearInterval(pingTimer);
                         clearTimeout(maxTimer);
-                        streamHub.removeWsViewer(deviceId, ws, viewerId);
+                        streamHub.removeWsViewer(deviceId, ws, viewerId, { graceMs: 2500 });
                     };
                     ws.on('close', cleanup);
                     ws.on('error', cleanup);
